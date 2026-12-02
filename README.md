@@ -1,10 +1,32 @@
 # Local LLMs on an Intel Arc Pro B70: benchmark, speedups, notes
 
-Working notes from two weeks of running 20-80B open-weight models on a single Intel Arc Pro B70 (32 GB) with
-llama.cpp (SYCL and Vulkan backends) and Strata, plus the small benchmark harness used to compare them. Everything
-here is generic: no personal paths, keys or hostnames; scripts take their locations from environment variables.
+Working notes from running 20-80B open-weight models on a single Intel Arc Pro B70 (32 GB) with `nextsycl`,
+llama.cpp (SYCL and Vulkan backends), and Strata, plus the benchmark harnesses and patches used to compare them.
+Everything here is generic: no personal paths, keys or hostnames; scripts take their locations from environment variables.
 
-## Seven results worth knowing
+## Latest report (2026-12-02): Fastest `pi` coding-agent harness on one Arc Pro B70 (`pinkling-b70`)
+
+Full report: **[`docs/19-pi-inkling-b70-report.md`](docs/19-pi-inkling-b70-report.md)** · Standalone turnkey repo: **[`pinkling-b70`](https://github.com/otaliptus/pinkling-b70)** · Engine patch: **[`patches/0064-nextsycl-inkling-pi-agent-cache-and-tok.patch`](patches/0064-nextsycl-inkling-pi-agent-cache-and-tok.patch)**
+
+Profiling 100-to-450-turn `@earendil-works/pi-coding-agent` (`pi`) sessions against `nextsycl` + DSpark on one 32 GB B70 showed that **over 55 % of end-to-end wall time was not GPU decode**: per-turn TTFT grew linearly to `2.27 s/turn` at 108K (`~80 %` of short-turn wall), `128K` compactions burned `~57 s` each, cold `pi --session` restarts cost `~33 s` each, and two silent protocol bugs were dropping `pi`'s entire `786`-token `role: "developer"` system prompt (`0` native `read`/`edit`/`write` calls across 541 turns) and overriding `--effort high` (`0.9`) down to `medium` (`0.7`).
+
+Merging `harness-hub/Inkling-2-Mini-pi-adapted` onto upstream BF16 `UD-Q8_K_XL` `attn_{q,k,v}` + `AtomicChat AD-Q4_K` `attn_output` (`73/100` vs `64/100` on a 100-task polyglot coding suite; `38/39` on the 39-task gate), landing **patch `0064`** (ring-shared DSpark INT8 Layer-1 KV checkpoints + single-sync DMA, post-EOS draft rollback raising `sl.live` GPU KV hits from `0 %` to **`91.4–97.7 %`**, monotonic active-special + barrier-prefix prompt tokenization cutting 108K CPU `encode` **`1,270 ms -> < 0.1 ms`**, `role: "developer"` support, and KV-cache-preserving `ThinkCap::Ink` `think_budget`), promoting `KV=q8` + `CTX=262144` (`256K`) + `EFFORT=high`, and pairing `pi` with [`scripts/pi-inkling-ext.js`](scripts/pi-inkling-ext.js) (parallel 2–4 tool calls/turn, `>24 KB` smart head+tail `bash` cap, and in-process continuation) delivered:
+
+| Workload / Metric | Before (`0063` `f16`, `128K`, stock `pi`) | **After (`0064` `KV=q8`, `256K`, `pinkling`)** | Gain |
+|---|---:|---:|---|
+| **Multi-turn `40K` TTFT / Turn Wall / Decode** | `1.161 s` / `2.01 s` / `125.9 tok/s` | **`0.663 s` / `1.06 s` / `174.3 tok/s`** | **`-42.9 %` TTFT, `-47.3 %` Wall, `+38.4 %` tok/s** |
+| **Multi-turn `80K` TTFT / Turn Wall / Decode** | `1.630 s` / `2.41 s` / `116.2 tok/s` | **`0.667 s` / `1.23 s` / `147.2 tok/s`** | **`-59.1 %` TTFT, `-49.0 %` Wall, `+26.7 %` tok/s** |
+| **Multi-turn `108K` TTFT / Turn Wall / Decode** | `2.271 s` / `2.85 s` / `125.3 tok/s` | **`0.796 s` / `1.10 s` / `153.2 tok/s`** | **`-64.9 %` TTFT, `-61.4 %` Wall, `+22.3 %` tok/s** |
+| **Multi-turn `150K` TTFT / Decode** | *(exceeded `131K` limit)* | **`0.681 s` / `103.5 tok/s`** | **New `>128K` capability**, `100 %` `live` KV |
+| **Live `pi -p` repo-audit micro-bench** | `39.75 s` (`15` turns, `0` multi-tool) | **`25.72 s` mean (`25.11 s` med, `9.7` turns)** | **`-35.3 %` wall**, `4–6` parallel multi-tool turns |
+| **25-min autonomous repo review** | `103.1K` tok (`86.7` eff tok/s), `6` cold restarts, `1` compact @ `113.7K` | **`143.3K` tok (`119.9` eff tok/s, `136.2` decode), `0` restarts, `0` compacts @ `192.8K`, `0.50 s` `100K+` TTFT** | **`+38.3 %` wall tok/s**, `91.4 %` `live` KV |
+| **60-min autonomous repo review** | `103.7K` tok (`52.0` eff tok/s), `9` cold restarts, `4` compacts @ `114.6K` | **`301.7K` tok (`92.9` eff tok/s, `132.5` decode), `51` in-proc, `245.7K` ctx, `0.70 s` `100K+` TTFT (`n=374`)** | **`+78.8 %` wall tok/s (`2.91x` tokens)**, `97.7 %` `live` KV |
+
+*(Default `KV=f16` remains 100 % bit-exact across all `18/18` teacher-forced score specs and `14/14` chat replay hashes; `KV=q8` at `256K` passes `24/24` multi-turn `convo` at `100 %`. Full one-by-one engineering record, including tested-and-dropped DSpark `sub32k-pi` and `(DRAFTS, PMIN)` A/Bs, in [`docs/19-pi-inkling-b70-report.md`](docs/19-pi-inkling-b70-report.md).)*
+
+---
+
+## Earlier results worth knowing
 1. **A hard thinking budget (~2048 tokens) beats unlimited thinking** for every Qwen-family reasoning model tried:
    higher score *and* 2-4x less wall time, because unlimited runs regularly think to the output limit and never
    answer. [`docs/04-thinking-budget.md`](docs/04-thinking-budget.md). Measured on Strata 0.1.44 and llama.cpp;
@@ -101,6 +123,7 @@ here is generic: no personal paths, keys or hostnames; scripts take their locati
 | [November 23 Inkling experiment record](docs/16-inkling-b70-experiment-log.md) | Exact models and runtime builds, graded-suite replay, experiments that stayed out of the release, and locations of the original measurements |
 | [`docs/17-inkling-decode-attention.md`](docs/17-inkling-decode-attention.md) | Native Inkling decode attention (patch 0061): shared check-step tile, reads-first kernels, global pointer casts; exactness checks, kernel and decode numbers, draft settings re-checked, what was not ported; 105 -> 115 tok/s |
 | [`docs/18-inkling-neon-decode.md`](docs/18-inkling-neon-decode.md) | Native Inkling decode & agent-serving stack (patches 0062–0064): single-launch ESIMD FlashDecoding, coupled INT8 DSpark + ring-shared INT8 KV + dynamic session-OOV head, SYCL command graphs, parallel MoE SFU, Q8_0 loop controllers, opt-in symmetric INT8 full-attention KV (`--opt-kv q8`), post-EOS live-KV rollback, and O(1) incremental prompt tokenization; 96.4 tok/s exact / 147.2 tok/s short (`f16`), 155.7–174.3 tok/s @ 40K / 110–153.2 tok/s @ 100K+ / 688,128 max ctx (`q8`), and 0.5–0.8 s multi-turn TTFT up to 245K |
+| **[`docs/19-pi-inkling-b70-report.md`](docs/19-pi-inkling-b70-report.md)** | **Full end-to-end `pi` + Inkling 2 Mini B70 optimization report (`pinkling-b70`):** `pi-adapted` BF16+`AD-Q4_K` LoRA merge, `role: "developer"` & `EFFORT=high` fixes, ring-shared DSpark INT8 DMA, post-EOS `sl.live` rollback (`97.7 %` live KV hits), `1,270 ms -> <0.1 ms` `O(1)` incremental prompt tokenization, `ThinkCap::Ink` `think_budget`, `KV=q8` `256K` promotion, `pi-inkling-ext.js` parallel tools & `>24 KB` `bash` cap, negative A/B record, and 25m/60m session benchmarks (`2.91x` end-to-end output tokens) |
 | [`bench/`](bench/) | the harness (stdlib Python + Docker sandbox) and the generated [`report.md`](bench/results/report.md) |
 | [`scripts/`](scripts/) | serve / build / sweep / profile / requant / perplexity scripts; DSpark reduced-vocabulary draft head (`make-dspark-subvocab.py`, `token-freq.py`, see 14); nextsycl inkling2 attention kernel bench (`inkling-attn-bench.sh`, see 17) |
 | [`patches/`](patches/) | llama.cpp patches (0001-0010) and Strata patches (0011-0018: in-file MTP head packer, Intel drafter path check, Intel server hook (0.2.10 only), SYCL DFlash2 planar Q6_K head gather, drafter check on the engine binary, launcher zero allowance, A/B drafter arm, tuned-DFlash2 test switch; 0011-0012 and 0014-0018 against v0.2.15). b11669: SYCL `out_prod` strided f32 fix (DFlash on SYCL); Vulkan: IQ2_XXS/NVFP4 integer-dot paths, dedicated NVFP4 mat-vec, top-k router fix, Intel policy + knobs, perf shapes. b11696: SYCL K-quant multi-column mat-vecs (0008), MTP draft timing (0009), Qwen3.5-class perf shapes (0010). On PR #29864 / master b11721 apply 0009-0010 only (0008 is superseded there, see 12). 0019-0029: Inkling 2 Mini on Unsloth's b12572-mix (SCALE strided source, get_rows launch split, NVFP4 SWAR decode, per-node GPU profiler, per-head FA mask, `inkling-fuse.cpp` fusions; see 13). 0030-0031: same tree, small-batch MoE and the DSpark drafter fixes. 0032-0053: Inkling 2 Mini Uncensored on ggml-org master 19bc41d (+ upstream #32799): ports of 0019-0029, Q5_0 MoE mat-vec, master-graph fusions, small-batch MoE, DSpark port, reduced-vocabulary draft head, q8_1 input cache, SYCL graphs for verify batches, confidence gate (off), debug aids; see 14. Patches 0054–0060 cover [native nextsycl on the B70](docs/15-inkling-nextsycl.md#reproduce-the-runtime); 0061 is the decode attention of [17](docs/17-inkling-decode-attention.md); 0062–0063 are the ESIMD FlashDecoding, coupled INT8 DSpark, SYCL-graph, parallel MoE SFU, and opt-in INT8 full-attention KV stack of [18](docs/18-inkling-neon-decode.md). |
