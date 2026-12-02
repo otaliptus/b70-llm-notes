@@ -8,7 +8,8 @@ if [[ ${1:-} == --help ]]; then
     echo 'WIDE_PREFILL defaults to 1 and lets the runtime select a memory-fitting prompt batch. Set it to 0 for the original policy.'
     echo 'PREFILL_CHUNK pins the prompt batch size explicitly.'
     echo 'Set DRAFT_WINDOW=2048 with runtime patch 0060 to limit long-context proposal attention. The default is 0.'
-    echo 'KV defaults to f16 (bit-exact); set KV=q8 with patch 0063 for symmetric INT8 full-attention KV.'
+    echo 'KV defaults to f16 (bit-exact); set KV=q8 with patch 0063+ for symmetric INT8 full-attention KV.'
+    echo 'EFFORT sets the default reasoning effort (low, medium, high, max; defaults to low).'
     echo 'PROMPT_CACHE_MIB sets the host checkpoint cache budget in MiB and defaults to 6144.'
     exit 0
 fi
@@ -39,5 +40,5 @@ exec docker run --rm --init --name "inkling-unc-native-$port" --stop-timeout 10 
     --entrypoint bash "${SYCL_IMAGE:-strata-sycl-dev}" -lc '
         source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1
         exec /runtime/nextsycl serve /models/inkling.gguf --gpu 0 --name inkling-2-mini \
-            --ctx "$1" --prompt-cache-mib "$2" --parallel 1 --host 0.0.0.0 --port 18081 --effort low
-    ' -- "$context" "${PROMPT_CACHE_MIB:-6144}"
+            --ctx "$1" --prompt-cache-mib "$2" --parallel 1 --host 0.0.0.0 --port 18081 --effort "$3"
+    ' -- "$context" "${PROMPT_CACHE_MIB:-6144}" "${EFFORT:-low}"
