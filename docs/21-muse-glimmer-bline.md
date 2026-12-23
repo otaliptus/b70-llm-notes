@@ -1,7 +1,8 @@
-# Muse Glimmer 1.5 30B at 100K context on one Arc Pro B70 (B-Line + patch 0065)
+# Muse Glimmer 1.5 30B at 100K context on one Arc Pro B70 (B-Line + patches 0065 and 0066)
 
 Goal: 150 tok/s decode at ~100K tokens of context without losing accuracy. **Result: 144.6 tok/s pooled. The goal was not met.**
-llama.cpp on the same tasks makes 58.2.
+llama.cpp on the same tasks makes 58.2. Patch 0066 (same day) is about prefill: a cold 100K prompt in 42-44 s instead of 60-64, see
+[Prefill](#prefill-patch-0066). The decode numbers below were measured with 0065 alone.
 
 - Model: Meta's official INT4 QAT release (4-bit codes, group 256, fractional offsets), 29.6B dense, 52 layers.
 - Engine: [B-Line](https://github.com/nxtlvlyt/b-line) `013c4c7` (Apache-2.0) with
@@ -27,8 +28,8 @@ seeds and the measure were written down before each B-Line benchmark.
   were run only once on the unmodified engine (117.3 pooled). That number is not reliable: its code part came out at 167.7 in the single
   run and at 107.4 over 18 runs.
 - Median step at 100K: 52.7 -> 38.2 ms.
-- Cold prefill of a 100K prompt: 60-64 s. Unmodified B-Line 55-59 s, so the patch makes prefill about 8 % slower (the weights are unpacked
-  for oneDNN per chunk). llama.cpp 88-92 s.
+- Cold prefill of a 100K prompt with 0065 alone: 60-64 s. Unmodified B-Line 55-59 s, so 0065 makes prefill about 8 % slower (the weights
+  are unpacked for oneDNN per chunk). llama.cpp 88-92 s. Patch 0066 below brings it to 42-44 s.
 
 ## Accuracy
 
@@ -42,7 +43,36 @@ seeds and the measure were written down before each B-Line benchmark.
 - The two tasks that only this engine had missed, 6 new samples each: 4/6 and 4/6; llama.cpp 4/6 and 0/6. No sign of a loss, but these
   samples are too small to rule out a small one.
 
-## What made it faster
+## Prefill (patch 0066)
+
+| | 0065 | 0065 + 0066 |
+|---|---:|---:|
+| engine alone, prose, 102,456 tokens | 61.9 s | **42.9 s** (2,389 tok/s) |
+| engine alone, code, 98,767 tokens | 59.2 s | **41.3 s** (2,394 tok/s) |
+| server, cold prompt, time to first token | 60-64 s | **41.7 / 42.2 / 43.8 s** (98.8K / 99.6K / 102.6K tokens) |
+| decode, same 22 runs (11 tasks, 2 seeds), pooled | 151.0 tok/s | 151.2 tok/s |
+
+The engine rows are one run each. About 4 s of the gain only recovers what the strip layout of 0065 had cost.
+
+**The limit is power.** The card sits at its 230 W cap for the whole prefill and clocks at 2.2-2.4 GHz instead of 2.8. Time follows energy
+per token, so what helps is moving less data, not keeping the units busier.
+
+1. **One-pass matrix kernel on the strip layout** (`qat_many.cpp`): no unpacking, no second product for the group offsets. Activations are
+   stored in the order the kernel reads them (blocks of 32 rows): loading them was the largest cost after the multiplications.
+   All matrices of a 1,024-row chunk: 336 -> 274 ms in a microbenchmark at the power limit.
+2. **Attention kernel for many rows** (`muse_pf.cpp`): 16 rows per hardware thread, INT8 queries, one BF16 value product, and no running
+   maximum per row. Global layers, mean over the prompt: 222 -> 96 ms per chunk.
+3. ESIMD versions of the two small kernels between the matrices: -9 ms per chunk.
+
+Accuracy, new against old build on the same tokens (negative = better): prose at 100K -0.0037 +- 0.0039 nats, code -0.0019 +- 0.0015 (640
+tokens). After 1.5K, 4.1K and 20K tokens (2,048 tokens each): code -0.002 +- 0.005, -0.008 +- 0.008, -0.003 +- 0.009; prose -0.005 +- 0.019,
++0.010 +- 0.034, -0.21 +- 0.035. No loss seen, but the prose rows are a weak test: that file is mostly unpredictable filler at those depths,
+and the old build moves by 0.06 there when only the chunk size changes.
+
+No gain: chunks of 2,048 rows, offsets through a BF16 systolic pass, other prefetch distances. Switches: `XEN_QAT_MANY=0` and
+`XEN_MUSE_PF_ATTN=0` go back to the kernels of 0065 (bit-identical results).
+
+## What made decode faster
 
 1. **Weights in contiguous strips, scale and offset applied in the same pass** (`qat_rows.cpp`). Every matrix read runs at about 90 % of the
    card's memory bandwidth. `o` and `down` have only 416 strips for 1,024 hardware threads, so two threads share a strip and the post-norm
@@ -77,6 +107,7 @@ task can be wrong by half: speed follows how predictable the sampled text is.
 ```sh
 git clone https://github.com/nxtlvlyt/b-line && cd b-line && git checkout 013c4c7
 git apply ../b70-llm-notes/patches/0065-b-line-muse-glimmer-100k-decode.patch
+git apply ../b70-llm-notes/patches/0066-b-line-muse-glimmer-prefill.patch
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=icpx && cmake --build build --target bline-server
 # weights: codes from the official Q4_K GGUF, scales / offsets / norms from meta-models/Muse-Glimmer-1.5-30B-INT4, checked against it
 PYTHONPATH=llama.cpp/gguf-py python3 scripts/make-glimmer-pack.py $MODELS_DIR/qat-pack Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
