@@ -1,0 +1,1257 @@
+diff --git a/include/xenithium/arch/common/dflash.hpp b/include/xenithium/arch/common/dflash.hpp
+index 99663b6..aebc7fe 100644
+--- a/include/xenithium/arch/common/dflash.hpp
++++ b/include/xenithium/arch/common/dflash.hpp
+@@ -347,6 +347,8 @@ class DFlash {
+     kernels::Strip4 sfc;        // XEN_DFLASH_STRIP >= 2
+     int8_t *s_aq = nullptr;     // strip4_quant's output for the matrix being multiplied
+     float *s_sa = nullptr, *s_rsq = nullptr;
++    int8_t *pf_aq = nullptr;    // strip4_many_quant's output (prefill_ctx)
++    float *pf_sa = nullptr, *pf_rsq = nullptr;
+     float *silu = nullptr;  // kernels::swiglu_table (int4 gate | up: swiglu in the GEMM's epilogue)
+     bf16 *t = nullptr, *tn = nullptr, *res = nullptr, *xn = nullptr, *xc = nullptr, *mix = nullptr, *mlp = nullptr, *hout = nullptr;
+     bf16 *qb = nullptr, *kb = nullptr, *vb = nullptr, *attn = nullptr, *h = nullptr;
+diff --git a/include/xenithium/kernels/attention/muse_glob.hpp b/include/xenithium/kernels/attention/muse_glob.hpp
+index dd99e10..879a8e5 100644
+--- a/include/xenithium/kernels/attention/muse_glob.hpp
++++ b/include/xenithium/kernels/attention/muse_glob.hpp
+@@ -20,4 +20,7 @@ struct MuseGlobArgs {
+   sycl::ext::oneapi::bfloat16 *out = nullptr;      // [rows][32][128]
+ };
+ sycl::event muse_glob_attn(sycl::queue &q, const MuseGlobArgs &a);
++// The same for the global layers (no window) when |score| < ~70: no reference pass, sums in registers (muse_glob2.cpp). units: 0, or for 17..24 rows the
++// cores per kv head of the first 16 rows.
++sycl::event muse_glob2_attn(sycl::queue &q, const MuseGlobArgs &a);
+ }  // namespace xenithium::kernels
+diff --git a/include/xenithium/kernels/attention/muse_pf.hpp b/include/xenithium/kernels/attention/muse_pf.hpp
+index 5eae572..cd41d53 100644
+--- a/include/xenithium/kernels/attention/muse_pf.hpp
++++ b/include/xenithium/kernels/attention/muse_pf.hpp
+@@ -15,4 +15,18 @@ struct MusePfArgs {
+   sycl::ext::oneapi::bfloat16 *out = nullptr;      // [rows][32][128]
+ };
+ sycl::event muse_pf_attn(sycl::queue &q, const MusePfArgs &a);
++// q | k | v rows of a prompt batch in bf16 -> q normalised (rotated with rope_cs), K / V quantised into the cache (muse_qkprep.cpp)
++struct MuseQkPrepArgs {
++  int rows = 0, ld = 0;
++  const sycl::ext::oneapi::bfloat16 *qkvg = nullptr;  // [rows][ld]: q 32 x 128, k 2 x 128, v 2 x 128, ..
++  sycl::ext::oneapi::bfloat16 *q = nullptr;           // [rows][32][128]
++  int8_t *k = nullptr, *v = nullptr;
++  float *ks = nullptr, *vs = nullptr;
++  const int32_t *pos_word = nullptr;
++  const float *rope_cs = nullptr;  // [rows][64 cos, 64 sin] (muse_rope_table); null: no rotation
++  int slot = 0, slot_pages = 0, ring_pages = 0;
++  float qk_scale = 1.f, eps = 0.f;
++};
++sycl::event muse_rope_table(sycl::queue &q, int rows, const int32_t *pos_word, const float *inv_freq, float *cs);
++sycl::event muse_qk_prep_pf(sycl::queue &q, const MuseQkPrepArgs &a);
+ }  // namespace xenithium::kernels
+diff --git a/include/xenithium/kernels/gemm/qat_rows.hpp b/include/xenithium/kernels/gemm/qat_rows.hpp
+index a4d6308..0dc1c60 100644
+--- a/include/xenithium/kernels/gemm/qat_rows.hpp
++++ b/include/xenithium/kernels/gemm/qat_rows.hpp
+@@ -45,13 +45,20 @@ inline bool qat_many_use(int m) {
+   static const bool on = [] { const char *e = std::getenv("XEN_QAT_MANY"); return qat_rows_use(1) && (!e || !*e || std::atoi(e) != 0); }();
+   return on && m > kQatRowsMax;
+ }
+-inline size_t qat_many_at(size_t r, size_t kk, size_t k) { return r / kQatRG * kQatRG * k + kk / 64 * (64 * kQatRG) + (kk & 1) * (32 * kQatRG) + r % kQatRG * 32 + (kk & 63) / 2; }
++inline size_t qat_many_at(size_t r, size_t kk, size_t k) { return r / kQatRG * kQatRG * k + kk / 32 * (32 * kQatRG) + r % kQatRG * 32 + kk % 32; }
+ inline size_t qat_many_sat(size_t r, size_t g, size_t ng) { return r / kQatRG * kQatRG * ng + g * kQatRG + r % kQatRG; }
+ // out: fp32, or bf16 [m][ldc] with b16
+ sycl::event qat_many_gemm(sycl::queue &q, int m, int n, int k, const int8_t *aq, const float *sa, const float *rsq, const uint8_t *w, const sycl::half *so, void *out, int ldc, bool b16);
+ // The kernels between two prompt-batch GEMMs, writing that layout: gate | up (bf16 [rows][2 inter]) -> swiglu -> int8; attention x sigmoid(gate) -> int8.
++// Every reader of a GEMM's result rounds it to bf16 first, so a prompt batch may write bf16 at once: call before the GEMM; qat_rows_bf16() tells the reader.
++void qat_many_allow_bf16(int m);
+ sycl::event qat_many_swiglu(sycl::queue &q, const uint16_t *gu, int inter, int rows, int8_t *aq, float *sa, float *rsq);
+-sycl::event qat_many_gate(sycl::queue &q, const sycl::ext::oneapi::bfloat16 *attn, const float *gate, int rows, int cols, int ld_gate, int8_t *aq, float *sa, float *rsq);
++// The next qat_many_gemm with bf16 output may apply the activation itself (columns gate | up): it then writes [rows][inter] bf16, qat_many_swiglu_done()
++// is true once, and only qat_many_quant is left to do. Same rounding as qat_many_swiglu, same bits.
++void qat_many_allow_swiglu();
++bool qat_many_swiglu_done();
++sycl::event qat_many_quant(sycl::queue &q, const uint16_t *x_b16, int k, int rows, int8_t *aq, float *sa, float *rsq);
++sycl::event qat_many_gate(sycl::queue &q, const sycl::ext::oneapi::bfloat16 *attn, const float *gate, int rows, int cols, int ld_gate, int8_t *aq, float *sa, float *rsq, bool gate_b16 = false);
+ // where element k of a row is stored
+ inline int qat_rows_perm(int k) { return (k & ~63) + ((k & 63) >> 1) + ((k & 1) << 5); }
+ }  // namespace xenithium:kernels
+diff --git a/include/xenithium/kernels/gemm/strip4.hpp b/include/xenithium/kernels/gemm/strip4.hpp
+index e8853a2..5f98c59 100644
+--- a/include/xenithium/kernels/gemm/strip4.hpp
++++ b/include/xenithium/kernels/gemm/strip4.hpp
+@@ -16,5 +16,8 @@ struct Strip4 {
+ sycl::event strip4_build(sycl::queue &q, const Strip4 &m, int col0, int cols, const sycl::ext::oneapi::bfloat16 *src);
+ // x bf16 [m][k] -> aq int8 [m][k] (even k first per 64), sa and rsq fp32 [m][k / 128]
+ sycl::event strip4_quant(sycl::queue &q, int m, int k, const sycl::ext::oneapi::bfloat16 *x, int8_t *aq, float *sa, float *rsq);
++// The same for prompt batches (qat_many.cpp): x -> aq in row groups of 32 (qat_many_at / qat_many_sat; room for m rounded up to 32 rows), out fp32 or bf16
++void strip4_many_quant(sycl::queue &q, int m, int k, const sycl::ext::oneapi::bfloat16 *x, int8_t *aq, float *sa, float *rsq);
++void strip4_many(sycl::queue &q, int m, const Strip4 &w, const int8_t *aq, const float *sa, const float *rsq, void *out, bool b16);
+ sycl::event strip4_gemm(sycl::queue &q, int m, const Strip4 &w, const int8_t *aq, const float *sa, const float *rsq, float *out);
+ }  // namespace xenithium:kernels
+diff --git a/src/arch/common/dflash.cpp b/src/arch/common/dflash.cpp
+index 76375de..147fa95 100644
+--- a/src/arch/common/dflash.cpp
++++ b/src/arch/common/dflash.cpp
+@@ -360,6 +360,11 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
+     if (strip) {
+       const size_t mk = static_cast<size_t>(std::max({ipc_, H, fcols_}));
+       cd.s_aq = static_cast<int8_t *>(dev(R * mk)), cd.s_sa = static_cast<float *>(dev(R * mk / 128 * 4)), cd.s_rsq = static_cast<float *>(dev(R * mk / 128 * 4));
++      static const bool pf_strip = [] { const char *e = std::getenv("XEN_DFLASH_PF_STRIP"); return !e || !*e || std::atoi(e) != 0; }();
++      if ((strip_env & 2) && pf_strip && k::qat_many_use(k::kQatRowsMax + 1)) {
++        const size_t pr = (static_cast<size_t>(opt.prefill_rows) + 31) / 32 * 32, pk = static_cast<size_t>(std::max(H, fcols_));
++        cd.pf_aq = static_cast<int8_t *>(dev(pr * pk)), cd.pf_sa = static_cast<float *>(dev(pr * pk / 128 * 4)), cd.pf_rsq = static_cast<float *>(dev(pr * pk / 128 * 4));
++      }
+     }
+     auto strip_mat = [&](const std::vector<std::string> &names, int n, int kk) {
+       k::Strip4 m;
+@@ -1548,6 +1553,21 @@ void DFlash::prefill_ctx(int m, int64_t pos0, int slot, const std::vector<Lend>
+   // device for the peer card's partial, so a host wait after card 0's sum but before card 1's fc (pf_dense's oneDNN
+   // route checks a new shape with a read-back and frees a scratch: both wait for the queue) would stall card 0 until the
+   // sum's bounded wait gives up and leave a wrong context sum.
++  if (Card &cd = cards_[0]; cards_.size() == 1 && cd.pf_aq && k::qat_many_use(m) && m <= opt_.prefill_rows) {  // the 4-bit weights the decode passes use, by the target's prompt kernel
++    auto &q = fab_.compute(0);
++    const Lend &b = lend[0];
++    k::df_rec_set(q, cd.pf_rec, pos0, slot);
++    k::strip4_many_quant(q, m, fcols_, cd.feat_pf + static_cast<size_t>(row0) * fcols_, cd.pf_aq, cd.pf_sa, cd.pf_rsq);
++    k::strip4_many(q, m, cd.sfc, cd.pf_aq, cd.pf_sa, cd.pf_rsq, b.t, true);
++    k::rms_norm_plain(q, m, H, b.t, nullptr, cd.hnorm, eps, b.tn);
++    k::strip4_many_quant(q, m, H, b.tn, cd.pf_aq, cd.pf_sa, cd.pf_rsq);
++    const k::DfRope rp{cd.cos, cd.sin, static_cast<int>(cap_)};
++    for (const Layer &ly : cd.layers) {
++      k::strip4_many(q, m, ly.skv, cd.pf_aq, cd.pf_sa, cd.pf_rsq, b.ykv, false);
++      k::df_prep(q, m, 0, cd.pf_rec, hq_, hkv_, nullptr, b.ykv, ly.qn, ly.kn, eps, rp, nullptr, nullptr, nullptr, ly.ring);
++    }
++    return;
++  }
+   for (size_t c = 0; c < cards_.size(); ++c) {
+     Card &cd = cards_[c];
+     auto &q = fab_.compute(c);
+diff --git a/src/arch/muse/engine_kernels.cpp b/src/arch/muse/engine_kernels.cpp
+index f36365e..c8f509d 100644
+--- a/src/arch/muse/engine_kernels.cpp
++++ b/src/arch/muse/engine_kernels.cpp
+@@ -1064,11 +1064,12 @@ void gate_apply_strided(sycl::queue &q, bf16 *attn, const float *gate, int rows,
+ }
+ 
+ void gate_apply_strided_qat_prequant(sycl::queue &q, const bf16 *attn, const float *gate, int rows, int cols, int ld_gate,
+-                                     int8_t *aq, float *sa, bf16 *rs_bf16) {
++                                     int8_t *aq, float *sa, bf16 *rs_bf16, bool gate_b16) {
+   if (rows < 1 || cols < 256 || (cols % 256) != 0 || ld_gate < cols)
+     throw std::invalid_argument("gate_apply_strided_qat_prequant: invalid dims");
+   static const bool vec = [] { const char *e = std::getenv("XEN_QAT_MANY_VEC"); return !e || !*e || std::atoi(e) != 0; }();
+-  if (vec && kernels::qat_many_use(rows)) { kernels::qat_many_gate(q, attn, gate, rows, cols, ld_gate, aq, sa, reinterpret_cast<float *>(rs_bf16)); return; }
++  if (vec && kernels::qat_many_use(rows)) { kernels::qat_many_gate(q, attn, gate, rows, cols, ld_gate, aq, sa, reinterpret_cast<float *>(rs_bf16), gate_b16); return; }
++  if (gate_b16) throw std::logic_error("gate_apply_strided_qat_prequant: bf16 gate");
+   const int ng = cols / 256;
+   const int ng_pad = (ng + 15) & ~15;
+   constexpr int kWg = 64;
+@@ -1261,6 +1262,11 @@ void swiglu_qat_prequant(sycl::queue &q, const float *gu, int inter, int rows, i
+   if (rows < 1 || inter < 256 || (inter % 256) != 0)
+     throw std::invalid_argument("swiglu_qat_prequant: invalid dims");
+   static const bool vec = [] { const char *e = std::getenv("XEN_QAT_MANY_VEC"); return !e || !*e || std::atoi(e) != 0; }();
++  if (kernels::qat_many_swiglu_done()) {
++    if (!gu_bf16 || !kernels::qat_many_use(rows)) throw std::logic_error("swiglu_qat_prequant: activated input in another layout");
++    kernels::qat_many_quant(q, reinterpret_cast<const uint16_t *>(gu), inter, rows, aq, sa, reinterpret_cast<float *>(rs_bf16));
++    return;
++  }
+   if (vec && gu_bf16 && kernels::qat_many_use(rows)) { kernels::qat_many_swiglu(q, reinterpret_cast<const uint16_t *>(gu), inter, rows, aq, sa, reinterpret_cast<float *>(rs_bf16)); return; }
+   const int ng = inter / 256;
+   const int ng_pad = (ng + 15) & ~15;
+diff --git a/src/arch/muse/engine_kernels.hpp b/src/arch/muse/engine_kernels.hpp
+index 40f8d05..d35ea91 100644
+--- a/src/arch/muse/engine_kernels.hpp
++++ b/src/arch/muse/engine_kernels.hpp
+@@ -103,7 +103,7 @@ void kv_compact_i4(sycl::queue &q, uint8_t *kcache, uint8_t *vcache, uint32_t *k
+ void gate_apply(sycl::queue &q, bf16 *attn, const float *gate, int n);
+ void gate_apply_strided(sycl::queue &q, bf16 *attn, const float *gate, int rows, int cols, int ld_gate);
+ void gate_apply_strided_qat_prequant(sycl::queue &q, const bf16 *attn, const float *gate, int rows, int cols, int ld_gate,
+-                                     int8_t *aq, float *sa, bf16 *rs_bf16);
++                                     int8_t *aq, float *sa, bf16 *rs_bf16, bool gate_b16 = false);
+ 
+ // Unrotate Hadamard-rotated V attention output ((1/sqrt(128)) * D * H_128 * attn) per 128-dim head and apply sigmoid gate.
+ void gate_apply_unrot128_strided(sycl::queue &q, bf16 *attn, const float *gate, int rows, int cols, int ld_gate);
+diff --git a/src/arch/muse/engine_model.cpp b/src/arch/muse/engine_model.cpp
+index 193ba5a..bd74730 100644
+--- a/src/arch/muse/engine_model.cpp
++++ b/src/arch/muse/engine_model.cpp
+@@ -173,6 +173,7 @@ struct EngineModel::Impl {
+     bf16 *mix_pf_w = nullptr;
+     const bf16 *final_norm = nullptr;
+     float *inv_freq = nullptr;
++    float *rope_cs = nullptr;  // [rows_max][64 cos, 64 sin] of the prompt batch (muse_rope_table)
+     std::vector<bf16 *> kv_k, kv_v;         // TP1/TP2 column split: this card's kv head slices
+     std::vector<bf16 *> kv_k_full, kv_v_full;  // TP2 row split: the whole KV (the peer's is the other card's, peer-accessible)
+     bf16 *kv_peer = nullptr;                // TP2 row split: the peer's KV base (my rows are written into it too)
+@@ -243,11 +244,12 @@ struct EngineModel::Impl {
+   bool step_graph_new = false;  // the last run recorded its step graph (step_recorded: not a step time), step_rows > 16 only
+   double cost_c0 = 16.0, cost_c1 = 0.36;  // spec_cost: ms = c0 + c1 x rows (XEN_MUSE_STEP_COST="c0,c1")
+   int copy_max_rows = 16;
+-  // muse_glob_attn (int8 KV, one card, one sequence): XEN_MUSE_GLOB=0 off, XEN_MUSE_GLOB_CUT, XEN_MUSE_GLOB_UNITS
++  // muse_glob_attn (int8 KV, one card, one sequence): XEN_MUSE_GLOB=0 off, 2 = the second version, XEN_MUSE_GLOB_CUT, XEN_MUSE_GLOB_UNITS
+   bool glob_fast = [] { const char *e = std::getenv("XEN_MUSE_GLOB"); return !e || std::atoi(e) != 0; }();
+   float glob_cut = [] { const char *e = std::getenv("XEN_MUSE_GLOB_CUT"); return e ? static_cast<float>(std::atof(e)) : 16.f; }();
+   // muse_pf_attn: prompt batches of at least this many rows (int8 KV, one card); XEN_MUSE_PF_ATTN=0 off, n = the least rows
+   int pf_attn_min = [] { const char *e = std::getenv("XEN_MUSE_PF_ATTN"); const int v = e && *e ? std::atoi(e) : 512; return v > 0 ? std::max(v, 33) : 1 << 30; }();
++  bool glob_v2 = [] { const char *e = std::getenv("XEN_MUSE_GLOB"); return e && std::atoi(e) == 2; }();  // XEN_MUSE_GLOB=2: muse_glob2_attn for the global layers
+   int glob_units = [] { const char *e = std::getenv("XEN_MUSE_GLOB_UNITS"); return e ? std::atoi(e) : 16; }();
+   bool logits_on_device = false;
+   bool verify_logits_in_gu = false;
+@@ -1761,6 +1763,7 @@ struct EngineModel::Impl {
+       S.attn_b = alloc<bf16>(c, R * QDl);
+       S.ffn_b = alloc<bf16>(c, R * Il);
+       S.ob = alloc<bf16>(c, R * D);
++      if (kv_i8 && C == 1) S.rope_cs = alloc<float>(c, R * 128);
+       S.q_f = alloc<float>(c, R * QDl);
+       S.k_f = alloc<float>(c, R * KVDl);
+       S.v_f = alloc<float>(c, R * KVDl);
+@@ -2056,6 +2059,7 @@ struct EngineModel::Impl {
+     int n_segs = 1;
+     int seg_m = 1;
+     int feat_mode = 0;               // 0 = none, 1 = prefill_features, 2 = step_features
++    bool kv_only = false;            // a prompt chunk with more prompt behind it: the last layer stops after its keys and values, no head
+     bool decode_head = false;        // true = head + softcap + device argmax on all rows; false = last_row -> row_host
+     bool multi_slot = false;         // true = use row_slots_d / row_pos_d / row_rope_pos_d + seg_rec_d
+     bool is_tree = false;
+@@ -2378,6 +2382,7 @@ struct EngineModel::Impl {
+                      std::chrono::duration<double, std::milli>(tw2 - tw0).count());
+       }
+     }
++    bool qkvg_b16 = false, rope_ready = false;  // this layer's q | k | v | gate is in bf16; the rotation table of this batch is built
+     for (int l = 0; l < (wave_ok ? 0 : cfg.layers); ++l) {
+       const bool local = cfg.local[static_cast<size_t>(l)] != 0;
+       const bool lane_here = lane_n > 0 && tp_col && fuse_pair_norm && rows >= 256 && !do_p && !tap0 && !debug && !sp.decode_head && qat_used(rows) &&
+@@ -2419,8 +2424,13 @@ struct EngineModel::Impl {
+         const bool fused_qkvg = can_qat_qkvg(c, l);
+         if (fused_qkvg) {
+           next_mat(w.o4);
++          qkvg_b16 = false;
++          const bool may16 = kv_i8 && C == 1 && !sp.multi_slot && !sp.is_tree && !sp.decode_head && !debug && S.rope_cs && HD == 128 && Hl == 32 && KVHl == 2 &&
++                             w.o4.corr != nullptr && !w.o_m.valid() && S.qat_aq && S.qat_sa && S.qat_rs;
++          if (may16) kernels::qat_many_allow_bf16(cnt);
+           kernels::onednn_qat_g256_gemm(q, cnt, w.qkvg4.n, w.qkvg4.k, S.qat_aq, S.qat_sa, S.qat_rs,
+                                         w.qkvg4.w, w.qkvg4.s, w.qkvg4.corr, S.qkvg_f, QKVGl);
++          if (may16) qkvg_b16 = kernels::qat_rows_bf16();
+         } else {
+           gemm(c, w.q, &w.q4, &w.q_m, S.xn, S.q_f, cnt, QDl);
+           gemm(c, w.k, &w.k4, &w.k_m, S.xn, S.k_f, cnt, KVDl);
+@@ -2461,7 +2471,18 @@ struct EngineModel::Impl {
+                           S.kv_ks4[static_cast<size_t>(l)], S.kv_vs4[static_cast<size_t>(l)], cnt, pos0_single + S.row0, S.inv_freq, Hl, KVHl, HD,
+                           cfg.qk_scale, cfg.rms_eps, local, S.ring_pages[static_cast<size_t>(l)], S.pos_word_d, td,
+                           ld_qkv, ld_qkv, ld_qkv, sid, spg, r_slots, r_pos, r_rope);
+-        else if (kv_i8)
++        else if (qkvg_b16) {
++          kernels::MuseQkPrepArgs a;
++          a.rows = cnt, a.ld = QKVGl, a.qkvg = reinterpret_cast<const bf16 *>(S.qkvg_f), a.q = S.q_b;
++          a.k = S.kv_k8[static_cast<size_t>(l)], a.v = S.kv_v8[static_cast<size_t>(l)], a.ks = S.kv_ks[static_cast<size_t>(l)], a.vs = S.kv_vs[static_cast<size_t>(l)];
++          a.pos_word = S.pos_word_d, a.slot = sid, a.slot_pages = spg, a.ring_pages = S.ring_pages[static_cast<size_t>(l)];
++          a.qk_scale = cfg.qk_scale, a.eps = cfg.rms_eps;
++          if (local) {
++            if (!rope_ready) kernels::muse_rope_table(q, cnt, S.pos_word_d, S.inv_freq, S.rope_cs);
++            rope_ready = true, a.rope_cs = S.rope_cs;
++          }
++          kernels::muse_qk_prep_pf(q, a);
++        } else if (kv_i8)
+           gpu::qk_prep_i8(q, q_ptr, k_ptr, v_ptr, S.q_b, S.kv_k8[static_cast<size_t>(l)], S.kv_v8[static_cast<size_t>(l)],
+                           S.kv_ks[static_cast<size_t>(l)], S.kv_vs[static_cast<size_t>(l)], cnt, pos0_single + S.row0, S.inv_freq, Hl, KVHl, HD,
+                           cfg.qk_scale, cfg.rms_eps, local, S.ring_pages[static_cast<size_t>(l)], S.pos_word_d, td,
+@@ -2472,6 +2493,10 @@ struct EngineModel::Impl {
+                        ld_qkv, ld_qkv, ld_qkv, sid, spg, r_slots, r_pos, r_rope);
+       }
+       if (do_p) { for (int cc = 0; cc < C; ++cc) sync_q(cc); auto t1 = now(); PA.qkprep_ms += ms(t0, t1); t0 = t1; }
++      if (sp.kv_only && l + 1 == cfg.layers) {  // nothing reads this chunk's output rows (the drafter's taps are earlier layers)
++        qat_ready_head = {false, false, false, false};
++        return;
++      }
+       barrier();  // TP2 row split: both cards' KV rows (own + peer writes) before either attention reads them
+       for (int c = 0; c < C; ++c) {
+         CardState &S = cs[static_cast<size_t>(c)];
+@@ -2522,8 +2547,13 @@ struct EngineModel::Impl {
+             ga.ancm = sp.is_tree ? S.tree_ancm_d : nullptr;
+             if (local) ga.window = static_cast<int>(cfg.sliding_window), ga.ring = S.ring_pages[static_cast<size_t>(l)], ga.depths = sp.is_tree ? S.tree_depths_d : nullptr;
+             ga.q = S.q_b, ga.out = S.attn_b;
+-            kernels::muse_glob_attn(q, ga);
+-          } else if (kv_i8 && C == 1 && !sp.multi_slot && !sp.is_tree && !sp.decode_head && cnt >= pf_attn_min) {
++            if (!local && glob_v2 && cfg.qk_scale < 5.f) {
++              ga.units = 0;
++              kernels::muse_glob2_attn(q, ga);
++            } else {
++              kernels::muse_glob_attn(q, ga);
++            }
++          } else if (kv_i8 && C == 1 && !sp.multi_slot && !sp.is_tree && !sp.decode_head && cnt >= pf_attn_min && cfg.qk_scale < 5.f) {  // |score| < 62: exp(score) and its sums are plain fp32
+             kernels::MusePfArgs pa;
+             pa.rows = cnt;
+             pa.k = S.kv_k8[static_cast<size_t>(l)], pa.v = S.kv_v8[static_cast<size_t>(l)];
+@@ -2570,10 +2600,11 @@ struct EngineModel::Impl {
+             gpu::gate_apply_unrot128_strided_qat_prequant(q, S.attn_b, S.qkvg_f + QDl + 2 * KVDl, cnt, QDl, QKVGl,
+                                                           S.qat_aq, S.qat_sa, S.qat_rs);
+           else
+-            gpu::gate_apply_strided_qat_prequant(q, S.attn_b, S.qkvg_f + QDl + 2 * KVDl, cnt, QDl, QKVGl,
+-                                                 S.qat_aq, S.qat_sa, S.qat_rs);
++            gpu::gate_apply_strided_qat_prequant(q, S.attn_b, qkvg_b16 ? reinterpret_cast<const float *>(reinterpret_cast<const bf16 *>(S.qkvg_f) + QDl + 2 * KVDl) : S.qkvg_f + QDl + 2 * KVDl,
++                                                 cnt, QDl, QKVGl, S.qat_aq, S.qat_sa, S.qat_rs, qkvg_b16);
+           next_mat(w.mlp_gu4);
+           if (S.o_f2 && fuse_pair_norm && C == 1 && kernels::qat_rows_use(cnt)) kernels::qat_rows_split_to(S.o_f2);  // the post-norm below adds the halves
++          if (fuse_pair_norm && C == 1 && !tp_col && !debug) kernels::qat_many_allow_bf16(cnt);  // the post-norm reads either
+           if (!lane_here) gemm(c, w.o, &w.o4, &w.o_m, S.attn_b, S.o_f, cnt, D);
+           kernels::qat_rows_split_to(nullptr);
+         } else {
+@@ -2667,7 +2698,7 @@ struct EngineModel::Impl {
+         LayerW &w = S.layers[static_cast<size_t>(l)];
+         next_mat(w.down4);
+         if (C == 1 && qat_used(S.rows_c) && (kernels::qat_rows_use(S.rows_c) || kernels::qat_many_use(S.rows_c)) && qat_onednn && w.down4.corr != nullptr && !w.mlp_down_m.valid() && S.qat_aq != nullptr && S.qat_sa != nullptr && S.qat_rs != nullptr)
+-          kernels::qat_rows_allow_bf16();
++          kernels::qat_rows_allow_bf16(), kernels::qat_many_allow_swiglu();
+         gemm(c, w.mlp_gu, qat_used(S.rows_c) ? &w.mlp_gu4 : nullptr, &w.mlp_gu_m, S.xn, S.gu_f, S.rows_c, 2 * mlp_il[static_cast<size_t>(c)]);
+       }
+       if (do_p) { for (int cc = 0; cc < C; ++cc) sync_q(cc); auto t1 = now(); PA.mlp_gu_ms += ms(t0, t1); t0 = t1; }
+@@ -2694,6 +2725,7 @@ struct EngineModel::Impl {
+         if (!fused_swiglu_q) qat_prequant(c, S.ffn_b, cnt, Il_c);
+         next_mat(l + 1 < cfg.layers ? S.layers[static_cast<size_t>(l + 1)].qkvg4 : S.head4);
+         if (S.o_f2 && fused_swiglu_q && fuse_pair_norm && C == 1 && kernels::qat_rows_use(cnt)) kernels::qat_rows_split_to(S.o_f2);
++        if (fused_swiglu_q && fuse_pair_norm && C == 1 && !tp_col && !debug) kernels::qat_many_allow_bf16(cnt);
+         if (!lane_here) gemm(c, w.mlp_down, &w.down4, &w.mlp_down_m, S.ffn_b, S.o_f, cnt, D);
+         kernels::qat_rows_split_to(nullptr);
+       }
+@@ -2854,6 +2886,14 @@ struct EngineModel::Impl {
+     } else {
+       submit_body();
+     }
++    if (sp.kv_only) {
++      sync_q(0);
++      if (do_p) { PA.step_card_ms += ms(t_step0, now()); PA.steps += 1; PA.rows_sum += rows; }
++      picks_n = 0;
++      logits_on_device = false;
++      verify_logits_in_gu = false;
++      return;
++    }
+     if (sp.decode_head) {
+       const int fT = fetch_arm;
+       fetch_arm = -1;
+@@ -3124,7 +3164,6 @@ void EngineModel::snap_free(int id) {
+ void EngineModel::set_vision_store(MuseVisionStore *store) { impl_->vision_store = store; }
+ 
+ void EngineModel::prefill(int slot, const int32_t *tokens, int n, int32_t next) {
+-  (void)next;
+   if (slot < 0 || slot >= impl_->num_slots) fail("prefill: slot " + std::to_string(slot) + " outside 0.." + std::to_string(impl_->num_slots - 1));
+   if (n < 1 || n > impl_->rows_max) fail("prefill rows " + std::to_string(n) + " outside 1.." + std::to_string(impl_->rows_max));
+   const int64_t V = impl_->cfg.vocab;
+@@ -3166,6 +3205,8 @@ void EngineModel::prefill(int slot, const int32_t *tokens, int n, int32_t next)
+   sp.slot0 = slot;
+   sp.tokens = has_img ? clean_toks.data() : tokens;
+   sp.img_spans = has_img ? &img_spans : nullptr;
++  static const bool kv_only = [] { const char *e = std::getenv("XEN_MUSE_PF_KV_ONLY"); return !e || !*e || std::atoi(e) != 0; }();
++  sp.kv_only = kv_only && next >= 0 && impl_->C == 1 && !impl_->cap_on && !impl_->debug;
+   static const bool ctime = std::getenv("XEN_MUSE_PF_WAVE_TIME") != nullptr;
+   const auto tc0 = std::chrono::steady_clock::now();
+   impl_->run(sp);
+diff --git a/src/kernels/CMakeLists.txt b/src/kernels/CMakeLists.txt
+index f5f8bb1..0d840bf 100644
+--- a/src/kernels/CMakeLists.txt
++++ b/src/kernels/CMakeLists.txt
+@@ -12,7 +12,7 @@ xenithium_kernel_family(gemm
+   REF     lora_ref.cpp)
+ xenithium_kernel_family(attention
+   SOURCES gqa.cpp gqa_sel.cpp qsa.cpp qsa_pf2.cpp kv_copy.cpp nemo_dsa_i4_s8.cpp
+-  XL      gqa_rows.cpp gqa_staged.cpp gqa_fa.cpp gqa_seg.cpp gqa_sdpa.cpp muse_glob.cpp muse_pf.cpp qsa_pf.cpp qsa_pf2_xl.cpp nemo_dsa_xmx.cpp
++  XL      gqa_rows.cpp gqa_staged.cpp gqa_fa.cpp gqa_seg.cpp gqa_sdpa.cpp muse_glob.cpp muse_glob2.cpp muse_pf.cpp muse_qkprep.cpp qsa_pf.cpp qsa_pf2_xl.cpp nemo_dsa_xmx.cpp
+   REF     qsa_ref.cpp)
+ xenithium_kernel_family(linear_attention
+   SOURCES gdn.cpp gdn_rows.cpp gdn_core8.cpp
+diff --git a/src/kernels/attention/muse_glob2.cpp b/src/kernels/attention/muse_glob2.cpp
+new file mode 100644
+index 0000000..9c1119f
+--- /dev/null
++++ b/src/kernels/attention/muse_glob2.cpp
+@@ -0,0 +1,287 @@
++// Global attention for decode / verify rows on the int8 KV, second version (see muse_glob.cpp for the first, still used for windowed layers).
++//
++// An item = one q head x 16 rows (or 8) with its sums in registers; a work-group (32 items = one Xe core at 256 GRF) = the 16 heads of one kv head x
++// two halves of every round's blocks, on a contiguous range of the context. 17..32 rows are two row blocks with their own work-groups, sized by cost.
++// p = exp(s) without reference or maximum: q and k are RMS-normalised (q x 3.87), so |s| <= 48 and the sums stay plain fp32; the merge only adds.
++// Inside a round the instructions of P.V (block b - 1), the exps of block b and q.k (block b + 1) alternate: the systolic unit and the ALUs of an
++// XVE only overlap that way (8 dpas + 96 ALU instructions interleaved cost as much as the 8 dpas alone).
++#include <sycl/ext/intel/esimd.hpp>
++
++#include <algorithm>
++#include <mutex>
++#include <stdexcept>
++#include <vector>
++
++#include "xenithium/kernels/attention/muse_glob.hpp"
++
++namespace xenithium::kernels {
++namespace {
++namespace g2 {
++namespace esimd = sycl::ext::intel::esimd;
++namespace xmx = esimd::xmx;
++using bf16 = sycl::ext::oneapi::bfloat16;
++constexpr int kD = 128, kG = 16, kNI = 32, kTiles = 2, kSubs = kTiles * 4, kHs = kSubs / 2, kOp = 512;
++constexpr int kVBase = kSubs * 4 * kOp, kSBase = kVBase + kSubs * 8 * kOp, kBank = kSBase + 2 * kSubs * 64, kSlm = 2 * kBank;  // K 32 KB, V 64 KB, scales 2 KB
++constexpr int kPart = 2 * 8 * kD + 16;  // floats per item: sums [group of 8][dc][row][16], then the rows' weight sums
++constexpr int kCores = 32;
++constexpr float kMul = 0.08838834764831845f;
++template <int G>
++class MuseGlob2K;
++class MuseGlob2MergeK;
++
++inline esimd::simd<float, 8> row_sum(esimd::simd<float, 128> v) SYCL_ESIMD_FUNCTION {
++  esimd::simd<float, 64> a = v.select<64, 2>(0) + v.select<64, 2>(1);
++  esimd::simd<float, 32> b = a.select<32, 2>(0) + a.select<32, 2>(1);
++  esimd::simd<float, 16> c = b.template select<16, 2>(0) + b.template select<16, 2>(1);
++  return c.select<8, 2>(0) + c.select<8, 2>(1);
++}
++struct Dev {
++  sycl::queue q;
++  float *buf = nullptr;
++};
++inline std::mutex g_mu;
++inline std::vector<Dev> g_devs;
++inline float *parts_of(sycl::queue &q) {
++  std::lock_guard<std::mutex> lk(g_mu);
++  for (auto &d : g_devs)
++    if (d.q == q) return d.buf;
++  Dev d{q, sycl::aligned_alloc_device<float>(4096, static_cast<size_t>(kCores) * kNI * kPart, q)};
++  if (!d.buf) throw std::runtime_error("muse_glob2: no VRAM for the partials");
++  g_devs.push_back(d);
++  return d.buf;
++}
++
++// one item's work: rows [r0, r0 + 8 G), unit `unit` of U of kv head kvh; the partials go to pb
++template <int G>
++inline void item(const MuseGlobArgs &a, int i, int kvh, int r0, int unit, int U, float *pb) SYCL_ESIMD_FUNCTION {
++  const int m = a.rows;
++  const auto *kp = reinterpret_cast<const uint8_t *>(a.k), *vp = reinterpret_cast<const uint8_t *>(a.v);
++  const float *ksp = a.ks, *vsp = a.vs;
++  const int32_t *pages = a.pages, *pos_word = a.pos_word;
++  const uint32_t *ancm = a.ancm;
++  const bf16 *qb = a.q;
++    constexpr int R = 8 * G;
++    constexpr auto kRD = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<64>};
++    constexpr auto kPF = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>};
++    const int h = i >> 1, th = i & 1;
++    const int p0 = pos_word[0], nt = (p0 + m + 63) >> 6;
++    // whole rounds per unit; the last ones (masks, slower) count as two more
++    const int nr = (nt + kTiles - 1) / kTiles, rlo = (nr + 2) * unit / U, rhi = unit + 1 == U ? nr : (nr + 2) * (unit + 1) / U;
++    const int tlo = (rlo < nr ? rlo : nr) * kTiles, thi = rhi * kTiles < nt ? rhi * kTiles : nt;
++    esimd::simd<int8_t, G * 1024> qa;
++    esimd::simd<float, R> sq, lr(0.f);
++    esimd::simd<uint32_t, R> an;
++#pragma unroll 1
++    for (int r = 0; r < R; ++r) {
++      const int row = r0 + r < m ? r0 + r : r0;
++      const esimd::simd<float, kD> f = esimd::block_load<bf16, kD>(qb + (static_cast<size_t>(row) * 32 + kvh * kG + h) * kD);
++      const float amax = esimd::hmax<float>(esimd::abs(f)), inv = amax > 0.f ? 127.f / amax : 0.f;
++      esimd::simd<float, kD> x = esimd::rnde<float, kD>(f * inv);
++      x = esimd::max(esimd::min(x, 127.f), -127.f);
++      esimd::simd<int8_t, kD> qv = x;
++#pragma unroll
++      for (int c = 0; c < 4; ++c) qa.template select<32, 1>((r >> 3) * 1024 + c * 256 + (r & 7) * 32) = qv.select<32, 1>(c * 32);
++      sq[r] = amax * (kMul / 127.f);
++      an[r] = ancm ? ancm[row] : (row >= 31 ? 0xffffffffu : ((2u << row) - 1u));
++    }
++    esimd::simd<float, G * 1024> oa(0.f);  // [group of 8][dc][row][16]
++    const int mysub = i >> 2, half = (i >> 1) & 1, isv = i & 1, y = (mysub & 3) * 16;  // what this item stages of every round
++    auto page_of = [&](int t) SYCL_ESIMD_FUNCTION {
++      const esimd::simd<int32_t, 1> pv = esimd::block_load<int32_t, 1>(pages + t, kPF);
++      return static_cast<int>(pv[0]);
++    };
++    auto stage = [&](int rd) SYCL_ESIMD_FUNCTION {  // round rd's K / V / scales -> its bank
++      const int tl = rd + (mysub >> 2);
++      if (tl >= thi) return;
++      const uint32_t bk = ((rd / kTiles) & 1) * kBank;
++      const size_t slot = (static_cast<size_t>(page_of(tl)) * 2 + kvh) * 64;
++      if (half == 0) esimd::slm_block_store<float, 16>(bk + static_cast<uint32_t>(kSBase + (isv * kSubs + mysub) * 64), esimd::block_load<float, 16>((isv ? vsp : ksp) + slot + y, kRD));
++      if (!isv) {
++        esimd::simd<uint8_t, 1024> raw = esimd::load_2d<uint8_t, 64, 16>(kp + slot * kD, kD - 1, 63, kD - 1, half * 64, y, kPF);
++        auto r32 = raw.template bit_cast_view<uint32_t, 16, 16>();
++#pragma unroll
++        for (int c2 = 0; c2 < 2; ++c2) {
++          esimd::simd<uint32_t, 128> kd = r32.template select<16, 1, 8, 1>(0, c2 * 8), bd;
++#pragma unroll
++          for (int pp = 0; pp < 8; ++pp) bd.template select<16, 1>(pp * 16) = kd.template select<16, 8>(pp);
++          esimd::slm_block_store<uint32_t, 128>(bk + static_cast<uint32_t>((mysub * 4 + half * 2 + c2) * kOp), bd);
++        }
++      } else {
++        esimd::simd<uint8_t, 1024> rav = esimd::load_2d<uint8_t, 64, 16>(vp + slot * kD, kD - 1, 63, kD - 1, half * 64, y, kPF);
++        auto r2 = rav.template bit_cast_view<int8_t, 16, 64>();
++#pragma unroll
++        for (int d4 = 0; d4 < 4; ++d4) {
++          const esimd::simd<int8_t, 256> sb = r2.template select<16, 1, 16, 1>(0, d4 * 16);
++          esimd::simd<bf16, 256> b = esimd::simd<float, 256>(sb), bv;
++#pragma unroll
++          for (int qq = 0; qq < 8; ++qq) {
++            bv.template select<16, 2>(qq * 32) = b.template select<16, 1>(2 * qq * 16);
++            bv.template select<16, 2>(qq * 32 + 1) = b.template select<16, 1>((2 * qq + 1) * 16);
++          }
++          esimd::slm_block_store<bf16, 256>(bk + static_cast<uint32_t>(kVBase + (mysub * 8 + half * 4 + d4) * kOp), bv);
++        }
++      }
++    };
++    auto pre = [&](int rd) SYCL_ESIMD_FUNCTION {
++      const int tl = rd + (mysub >> 2);
++      if (tl >= thi) return;
++      const size_t slot = (static_cast<size_t>(page_of(tl)) * 2 + kvh) * 64;
++      esimd::prefetch_2d<uint8_t, 64, 16>((isv ? vp : kp) + slot * kD, kD - 1, 63, kD - 1, half * 64, y, kPF);
++      if (half == 0) esimd::prefetch<float, 16>((isv ? vsp : ksp) + slot + y, kPF);
++    };
++    for (int x = 0; x <= 1; ++x) pre(tlo + x * kTiles);
++    stage(tlo);
++#pragma unroll 1
++    for (int rd = tlo; rd < thi; rd += kTiles) {
++      const int ntl = thi - rd < kTiles ? thi - rd : kTiles, nsub = ntl * 4;
++      const uint32_t bk = ((rd / kTiles) & 1) * kBank;
++      esimd::barrier();  // this round is staged; the bank of the next one has no reader left
++      pre(rd + (1 + 1) * kTiles);
++      esimd::simd<int32_t, G * 128> S;
++      esimd::simd<bf16, G * 128> Pp;
++      auto qk = [&](int sub, int c) SYCL_ESIMD_FUNCTION {
++        const esimd::simd<int8_t, 512> kb = esimd::slm_block_load<int8_t, 512>(bk + static_cast<uint32_t>((sub * 4 + c) * kOp));
++#pragma unroll
++        for (int rb = 0; rb < G; ++rb) {
++          esimd::simd<int32_t, 128> x = S.template select<128, 1>(rb * 128);
++          x = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8, 128, 512, 256>(x, kb, qa.template select<256, 1>(rb * 1024 + c * 256));
++          S.template select<128, 1>(rb * 128) = x;
++        }
++      };
++      auto pv = [&](int sub, int dc) SYCL_ESIMD_FUNCTION {
++        const esimd::simd<bf16, 256> vb = esimd::slm_block_load<bf16, 256>(bk + static_cast<uint32_t>(kVBase + (sub * 8 + dc) * kOp));
++#pragma unroll
++        for (int rb = 0; rb < G; ++rb) {
++          esimd::simd<float, 128> o = oa.template select<128, 1>(rb * 1024 + dc * 128);
++          o = xmx::dpas<8, 8, float, float, bf16, bf16>(o, vb, esimd::simd<bf16, 128>(Pp.template select<128, 1>(rb * 128)));
++          oa.template select<128, 1>(rb * 1024 + dc * 128) = o;
++        }
++      };
++      const int s0 = th * kHs;
++      if (ntl == kTiles && (rd + kTiles) * 64 <= p0) {  // every token before every row: straight line
++        esimd::simd<float, kHs * 16> ks = esimd::slm_block_load<float, kHs * 16>(bk + static_cast<uint32_t>(kSBase + s0 * 64));
++        esimd::simd<float, kHs * 16> vs = esimd::slm_block_load<float, kHs * 16>(bk + static_cast<uint32_t>(kSBase + (kSubs + s0) * 64));
++        S = 0;
++#pragma unroll
++        for (int c = 0; c < 4; ++c) qk(s0, c);
++#pragma unroll
++        for (int b = 0; b < kHs; ++b) {
++          const esimd::simd<float, 16> kst = ks.template select<16, 1>(b * 16), vst = vs.template select<16, 1>(b * 16);
++          esimd::simd<float, G * 128> p;
++#pragma unroll
++          for (int dc = 0; dc < 8; ++dc) {
++            if (b > 0) pv(s0 + b - 1, dc);
++#pragma unroll
++            for (int r = dc * G; r < dc * G + G; ++r) {
++              esimd::simd<float, 16> x = S.template select<16, 1>(r * 16);
++              x *= kst;
++              p.template select<16, 1>(r * 16) = esimd::exp(esimd::simd<float, 16>(x * static_cast<float>(sq[r])));
++            }
++          }
++#pragma unroll
++          for (int rb = 0; rb < G; ++rb) lr.template select<8, 1>(rb * 8) += row_sum(p.template select<128, 1>(rb * 128));
++          S = 0;
++#pragma unroll
++          for (int c = 0; c < 4; ++c) {
++            if (b + 1 < kHs) qk(s0 + b + 1, c);
++#pragma unroll
++            for (int r = c * 2 * G; r < c * 2 * G + 2 * G; ++r) Pp.template select<16, 1>(r * 16) = esimd::simd<bf16, 16>(esimd::simd<float, 16>(p.template select<16, 1>(r * 16) * vst));
++          }
++        }
++#pragma unroll
++        for (int dc = 0; dc < 8; ++dc) pv(s0 + kHs - 1, dc);
++      } else {
++#pragma unroll 1
++      for (int sub = s0; sub < s0 + kHs && sub < nsub; ++sub) {  // the end of the context: masks (later slots, drafts a row does not descend from)
++        const int tb = (rd + (sub >> 2)) * 64 + (sub & 3) * 16;
++        const esimd::simd<float, 16> kst = esimd::slm_block_load<float, 16>(bk + static_cast<uint32_t>(kSBase + sub * 64)), vst = esimd::slm_block_load<float, 16>(bk + static_cast<uint32_t>(kSBase + (kSubs + sub) * 64));
++        const esimd::simd<int32_t, 16> rel = esimd::simd<int32_t, 16>(0, 1) + (tb - p0), rc = esimd::max(esimd::min(rel, 31), 0);
++        S = 0;
++#pragma unroll
++        for (int c = 0; c < 4; ++c) qk(sub, c);
++#pragma unroll 1
++        for (int r = 0; r < R; ++r) {
++          esimd::simd<uint32_t, 16> live = (esimd::simd<uint32_t, 16>(static_cast<uint32_t>(an[r])) >> esimd::simd<uint32_t, 16>(rc)) & 1u;
++          live.merge(esimd::simd<uint32_t, 16>(0u), rel > 31);
++          live.merge(esimd::simd<uint32_t, 16>(1u), rel < 0);
++          esimd::simd<float, 16> x = S.template select<16, 1>(r * 16);
++          x = x * kst * static_cast<float>(sq[r]);
++          x.merge(esimd::simd<float, 16>(0.f), live == 0u);  // an unwritten slot's scales may be anything
++          esimd::simd<float, 16> p = esimd::exp(x);
++          p.merge(esimd::simd<float, 16>(0.f), live == 0u);
++          lr[r] += esimd::reduce<float>(p, std::plus<>());
++          p *= vst;
++          p.merge(esimd::simd<float, 16>(0.f), live == 0u);
++          Pp.template select<16, 1>(r * 16) = esimd::simd<bf16, 16>(p);
++        }
++#pragma unroll
++        for (int dc = 0; dc < 8; ++dc) pv(sub, dc);
++      }
++      }
++      stage(rd + kTiles);
++    }
++#pragma unroll
++    for (int e = 0; e < G * 8; ++e) esimd::block_store<float, 128>(pb + e * 128, esimd::simd<float, 128>(oa.template select<128, 1>(e * 128)));
++    esimd::block_store<float, R>(pb + 2048, lr);
++}
++// KIND 1, 2: one block of 8 / 16 rows on all cores; 3: 16 rows on ua units per kv head, 8 rows on the rest; 4: 16 + 16
++template <int KIND>
++void scan(sycl::queue &q, const MuseGlobArgs &a, int ua, float *parts) {
++  constexpr int C = kCores / 2;
++  q.parallel_for<MuseGlob2K<KIND>>(sycl::nd_range<1>(static_cast<size_t>(kCores) * kNI, kNI), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
++    esimd::slm_init<kSlm>();
++    const int g = static_cast<int>(it.get_group(0)), i = static_cast<int>(it.get_local_id(0)), kvh = g & 1, u = g >> 1;
++    float *const pb = parts + (static_cast<size_t>(g) * kNI + i) * kPart;
++    if constexpr (KIND == 1) item<1>(a, i, kvh, 0, u, C, pb);
++    if constexpr (KIND == 2) item<2>(a, i, kvh, 0, u, C, pb);
++    if constexpr (KIND == 3) {
++      if (u < ua) item<2>(a, i, kvh, 0, u, ua, pb);
++      else item<1>(a, i, kvh, 16, u - ua, C - ua, pb);
++    }
++    if constexpr (KIND == 4) item<2>(a, i, kvh, (u & 1) * 16, u >> 1, C / 2, pb);
++  });
++}
++// adds the partials of the units; one item per (group of 8 rows, kv head, q head, 16 dims)
++inline sycl::event merge(sycl::queue &q, const MuseGlobArgs &a, int ua, const float *parts) {
++  const int m = a.rows, ng = (m + 7) / 8;
++  bf16 *out = a.out;
++  return q.parallel_for<MuseGlob2MergeK>(sycl::nd_range<1>(static_cast<size_t>(2) * kG * ng * 8, 32), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
++    const int id = static_cast<int>(it.get_global_id(0)), dc = id & 7, h = (id >> 3) & 15, kvh = (id >> 7) & 1, gr = id >> 8, rb = gr & 1;
++    const int u0 = ng == 3 ? (gr == 2 ? ua : 0) : ng == 4 ? gr >> 1 : 0, u1 = ng == 3 && gr < 2 ? ua : kCores / 2, st = ng == 4 ? 2 : 1;
++    esimd::simd<float, 128> o(0.f);
++    esimd::simd<float, 8> l(0.f);
++#pragma unroll 1
++    for (int u = u0; u < u1; u += st) {
++#pragma unroll
++      for (int th = 0; th < 2; ++th) {
++        const float *pb = parts + (static_cast<size_t>(u * 2 + kvh) * kNI + h * 2 + th) * kPart;
++        o += esimd::block_load<float, 128>(pb + (rb * 8 + dc) * 128);
++        l += esimd::block_load<float, 8>(pb + 2048 + rb * 8);
++      }
++    }
++    l = 1.f / l;
++#pragma unroll 1
++    for (int r = 0; r < 8; ++r) {
++      const int row = gr * 8 + r;
++      if (row >= m) continue;
++      const esimd::simd<bf16, 16> x = esimd::simd<float, 16>(o.select<16, 1>(r * 16) * static_cast<float>(l[r]));
++      esimd::block_store<bf16, 16>(out + (static_cast<size_t>(row) * 32 + kvh * kG + h) * kD + dc * 16, x);
++    }
++  });
++}
++}  // namespace g2
++}  // namespace
++
++sycl::event muse_glob2_attn(sycl::queue &q, const MuseGlobArgs &a) {
++  if (a.rows < 1 || a.rows > 32 || a.window) throw std::invalid_argument("muse_glob2_attn: 1..32 rows, no window");
++  float *const parts = g2::parts_of(q);
++  const int ua = a.units > 0 && a.units < g2::kCores / 2 ? a.units : 10;  // 17..24 rows: the cores of the first 16
++  switch ((a.rows + 7) / 8) {
++    case 1: g2::scan<1>(q, a, ua, parts); break;
++    case 2: g2::scan<2>(q, a, ua, parts); break;
++    case 3: g2::scan<3>(q, a, ua, parts); break;
++    default: g2::scan<4>(q, a, ua, parts); break;
++  }
++  return g2::merge(q, a, ua, parts);
++}
++}  // namespace xenithium::kernels
+diff --git a/src/kernels/attention/muse_pf.cpp b/src/kernels/attention/muse_pf.cpp
+index 8eeaea2..6458d89 100644
+--- a/src/kernels/attention/muse_pf.cpp
++++ b/src/kernels/attention/muse_pf.cpp
+@@ -3,8 +3,8 @@
+ // Prefill runs at the card's power limit, so its speed is set by the energy per token, and most of that is moving operands, not multiplying.
+ // gqa_fa.cpp's body gives an item 8 rows: every K and V operand it loads from SLM serves 8 rows. Here an item = one q head x 16 rows, and a
+ // work-group (32 items = one Xe core at 256 GRF) = 32 rows x the 16 heads of one kv head: half the SLM reads per (row, token) and half the
+-// staging. The softmax keeps no running maximum: weights are p = exp(s - ref) with ref fixed per row, taken from its first block, and raised only when
+-// the row's sum passes 1e13 (that block is then redone), which leaves one conversion, two multiplies, one exp, one sum and one scale per pair.
++// staging. The softmax needs no running maximum and no reference: q and k are RMS-normalised, |s| <= 3.87 sqrt(128) = 44 (48 with the worst int8
++// rounding), so p = exp(s) and its sums over 128K tokens stay in [1e-21, 1e26]. (An overflow check per block, never taken, cost 30 % of the time.)
+ // q is one int8 code per element (scale per (row, head), as K itself), P is rounded to bf16 once: the arithmetic of muse_glob.cpp (decode).
+ #include <sycl/ext/intel/esimd.hpp>
+ 
+@@ -25,12 +25,6 @@ constexpr float kMul = 0.08838834764831845f;                      // 1 / sqrt(12
+ template <bool W>
+ class MusePfK;
+ 
+-inline esimd::simd<float, 8> row_max(esimd::simd<float, 128> v) SYCL_ESIMD_FUNCTION {
+-  esimd::simd<float, 64> a = esimd::max(esimd::simd<float, 64>(v.select<64, 2>(0)), esimd::simd<float, 64>(v.select<64, 2>(1)));
+-  esimd::simd<float, 32> b = esimd::max(esimd::simd<float, 32>(a.select<32, 2>(0)), esimd::simd<float, 32>(a.select<32, 2>(1)));
+-  esimd::simd<float, 16> c = esimd::max(esimd::simd<float, 16>(b.select<16, 2>(0)), esimd::simd<float, 16>(b.select<16, 2>(1)));
+-  return esimd::max(esimd::simd<float, 8>(c.select<8, 2>(0)), esimd::simd<float, 8>(c.select<8, 2>(1)));
+-}
+ inline esimd::simd<float, 8> row_sum(esimd::simd<float, 128> v) SYCL_ESIMD_FUNCTION {
+   esimd::simd<float, 64> a = v.select<64, 2>(0) + v.select<64, 2>(1);
+   esimd::simd<float, 32> b = a.select<32, 2>(0) + a.select<32, 2>(1);
+@@ -73,7 +67,7 @@ sycl::event body(sycl::queue &q, const MusePfArgs &a) {
+     }
+     const int rmin = p0 + rb0, rmax = rmin + 15;
+     esimd::simd<float, 2048> oa(0.f);  // [group of 8][dc][row][16 dims]
+-    esimd::simd<float, 16> ref(-1e30f), lr(0.f);
++    esimd::simd<float, 16> lr(0.f);
+     const esimd::simd<int32_t, 16> tk(0, 1);
+     auto page_of = [&](int t) SYCL_ESIMD_FUNCTION { return static_cast<size_t>(pages[W ? t % ring : t]); };
+     // item i's share of a round: block i & 7 (tile (i & 7) >> 2, 16 tokens), dims 64 x ((i >> 3) & 1), K (i < 16) or V
+@@ -117,6 +111,67 @@ sycl::event body(sycl::queue &q, const MusePfArgs &a) {
+       }
+       esimd::barrier();  // the round is staged
+       if (mt + 2 < ntiles) esimd::prefetch_2d<uint8_t, 64, 16>(kvb + (page_of(mt + 2) * 2 + kvh) * 64 * kD, kD - 1, 63, kD - 1, half * 64, (sub & 3) * 16, kRD);
++      // The usual round: every token before every row (and inside its window). A pipeline without branches, because the systolic
++      // unit and the ALUs only overlap when their instructions alternate: P.V of block b - 1 between the exps of block b, q.k of b + 1 behind it.
++      if ((t + 2) * 64 <= rmin && t + 2 <= ntiles && (!W || t * 64 > rmax - win)) {
++        const size_t sl0 = (page_of(t) * 2 + kvh) * 64, sl1 = (page_of(t + 1) * 2 + kvh) * 64;
++        esimd::simd<float, 64> k0 = esimd::block_load<float, 64>(ksp + sl0, kRD), k1 = esimd::block_load<float, 64>(ksp + sl1, kRD);
++        esimd::simd<float, 64> v0 = esimd::block_load<float, 64>(vsp + sl0, kRD), v1 = esimd::block_load<float, 64>(vsp + sl1, kRD);
++        esimd::simd<int32_t, 256> S(0);
++        esimd::simd<bf16, 256> Pp;  // block b - 1
++        auto qk = [&](int b, int c) SYCL_ESIMD_FUNCTION {
++          const esimd::simd<int8_t, 512> kb = esimd::slm_block_load<int8_t, 512>(static_cast<uint32_t>((b * 4 + c) * kOpB));
++#pragma unroll
++          for (int rb = 0; rb < 2; ++rb) {
++            esimd::simd<int32_t, 128> x = S.template select<128, 1>(rb * 128);
++            x = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8, 128, 512, 256>(x, kb, qa.template select<256, 1>(rb * 1024 + c * 256));
++            S.template select<128, 1>(rb * 128) = x;
++          }
++        };
++        auto pv = [&](int b, int dc) SYCL_ESIMD_FUNCTION {
++          const esimd::simd<bf16, 256> vb = esimd::slm_block_load<bf16, 256>(static_cast<uint32_t>(kVBase + (b * 8 + dc) * kOpB));
++#pragma unroll
++          for (int rb = 0; rb < 2; ++rb) {
++            esimd::simd<float, 128> o = oa.template select<128, 1>(rb * 1024 + dc * 128);
++            o = xmx::dpas<8, 8, float, float, bf16, bf16>(o, vb, esimd::simd<bf16, 128>(Pp.template select<128, 1>(rb * 128)));
++            oa.template select<128, 1>(rb * 1024 + dc * 128) = o;
++          }
++        };
++#pragma unroll
++        for (int c = 0; c < 4; ++c) qk(0, c);
++#pragma unroll
++        for (int b = 0; b < kSubs; ++b) {
++          const esimd::simd<float, 16> kst = b < 4 ? k0.template select<16, 1>((b & 3) * 16) : k1.template select<16, 1>((b & 3) * 16);
++          const esimd::simd<float, 16> vst = b < 4 ? v0.template select<16, 1>((b & 3) * 16) : v1.template select<16, 1>((b & 3) * 16);
++          esimd::simd<float, 256> p;
++          esimd::simd<float, 16> ls;
++#pragma unroll
++          for (int dc = 0; dc < 8; ++dc) {
++            if (b > 0) pv(b - 1, dc);
++#pragma unroll
++            for (int r = dc * 2; r < dc * 2 + 2; ++r) {
++              esimd::simd<float, 16> x = S.template select<16, 1>(r * 16);
++              x *= kst;
++              p.template select<16, 1>(r * 16) = esimd::exp(esimd::simd<float, 16>(x * static_cast<float>(sq[r])));
++            }
++            if (dc == 3) ls.template select<8, 1>(0) = lr.template select<8, 1>(0) + row_sum(p.template select<128, 1>(0));
++            if (dc == 7) ls.template select<8, 1>(8) = lr.template select<8, 1>(8) + row_sum(p.template select<128, 1>(128));
++          }
++          esimd::simd<bf16, 256> P;
++          S = 0;
++#pragma unroll
++          for (int c = 0; c < 4; ++c) {
++            if (b + 1 < kSubs) qk(b + 1, c);
++#pragma unroll
++            for (int r = c * 4; r < c * 4 + 4; ++r) P.template select<16, 1>(r * 16) = esimd::simd<bf16, 16>(esimd::simd<float, 16>(p.template select<16, 1>(r * 16) * vst));
++          }
++          lr = ls;
++          Pp = P;
++        }
++#pragma unroll
++        for (int dc = 0; dc < 8; ++dc) pv(kSubs - 1, dc);
++        continue;
++      }
+ #pragma unroll 1
+       for (int b = 0; b < kSubs; ++b) {
+         const int tb = t * 64 + b * 16;  // the block's first token
+@@ -142,7 +197,6 @@ sycl::event body(sycl::queue &q, const MusePfArgs &a) {
+ #pragma unroll
+         for (int rb = 0; rb < 2; ++rb) {
+           esimd::simd<float, 128> s = S.template select<128, 1>(rb * 128), p;
+-          esimd::simd<float, 8> l0 = lr.template select<8, 1>(rb * 8), rf = ref.template select<8, 1>(rb * 8), ls;
+           const esimd::simd<float, 8> sg = sq.template select<8, 1>(rb * 8);
+           esimd::simd<uint16_t, 128> dead(0);
+           if (!open)
+@@ -153,32 +207,13 @@ sycl::event body(sycl::queue &q, const MusePfArgs &a) {
+               if constexpr (W) d |= tk + tb <= pr - win;
+               dead.template select<16, 1>(r * 16) = esimd::simd<uint16_t, 16>(d);
+             }
+-          auto weigh = [&]() SYCL_ESIMD_FUNCTION {
+-#pragma unroll
+-            for (int r = 0; r < 8; ++r) p.template select<16, 1>(r * 16) = esimd::exp(esimd::simd<float, 16>(s.template select<16, 1>(r * 16) * static_cast<float>(sg[r]) - static_cast<float>(rf[r])));
+-            if (!open) p.merge(esimd::simd<float, 128>(0.f), dead != 0);
+-            ls = l0 + row_sum(p);
+-          };
+ #pragma unroll
+-          for (int r = 0; r < 8; ++r) s.template select<16, 1>(r * 16) *= kst;
++          for (int r = 0; r < 8; ++r) s.template select<16, 1>(r * 16) *= kst * static_cast<float>(sg[r]);
+           if (!open) s.merge(esimd::simd<float, 128>(0.f), dead != 0);  // an unwritten slot's scale may be anything
+-          weigh();
+-          if (!(ls <= 1e13f).all()) {  // the first block of a row, or a far larger score than its first ones: a new reference
+-            esimd::simd<float, 128> sc;
+-#pragma unroll
+-            for (int r = 0; r < 8; ++r) sc.template select<16, 1>(r * 16) = s.template select<16, 1>(r * 16) * static_cast<float>(sg[r]);
+-            if (!open) sc.merge(esimd::simd<float, 128>(-1e30f), dead != 0);
+-            const esimd::simd<float, 8> nr = esimd::max(rf, row_max(sc));
+-            const esimd::simd<float, 8> al = esimd::exp(esimd::simd<float, 8>(esimd::max(rf - nr, -100.f)));
+-            l0 *= al;
+-#pragma unroll
+-            for (int r = 0; r < 8; ++r)
+-#pragma unroll
+-              for (int dc = 0; dc < 8; ++dc) oa.template select<16, 1>(rb * 1024 + dc * 128 + r * 16) *= static_cast<float>(al[r]);
+-            rf = nr;
+-            ref.template select<8, 1>(rb * 8) = nr;
+-            weigh();
+-          }
++#pragma unroll
++          for (int r = 0; r < 8; ++r) p.template select<16, 1>(r * 16) = esimd::exp(esimd::simd<float, 16>(s.template select<16, 1>(r * 16)));
++          if (!open) p.merge(esimd::simd<float, 128>(0.f), dead != 0);
++          const esimd::simd<float, 8> ls = lr.template select<8, 1>(rb * 8) + row_sum(p);
+           lr.template select<8, 1>(rb * 8) = ls;
+ #pragma unroll
+           for (int r = 0; r < 8; ++r) p.template select<16, 1>(r * 16) *= vst;
+diff --git a/src/kernels/attention/muse_qkprep.cpp b/src/kernels/attention/muse_qkprep.cpp
+new file mode 100644
+index 0000000..db9b262
+--- /dev/null
++++ b/src/kernels/attention/muse_qkprep.cpp
+@@ -0,0 +1,72 @@
++// q / k / v of a prompt batch -> normalised (and for windowed layers rotated) q in bf16, int8 K and V with their scales in the cache. The arithmetic of
++// gpu::qk_prep_i8, for one sequence and the matrix kernel's bf16 output, with whole heads in registers instead of 64 work-items per head.
++#include <sycl/ext/intel/esimd.hpp>
++
++#include "xenithium/kernels/attention/muse_pf.hpp"
++
++namespace xenithium::kernels {
++namespace {
++namespace esimd = sycl::ext::intel::esimd;
++using bf16 = sycl::ext::oneapi::bfloat16;
++class MuseQkPrepPfK;
++class MuseRopeTableK;
++constexpr int kD = 128;
++// x (bf16 values) / rms(x) x mul
++inline float inv_rms(const esimd::simd<float, kD> &x, float eps) SYCL_ESIMD_FUNCTION {
++  const esimd::simd<float, kD> xx = x * x;
++  return esimd::div_ieee(esimd::simd<float, 1>(1.f), esimd::sqrt_ieee(esimd::simd<float, 1>(esimd::reduce<float>(xx, std::plus<>{}) / static_cast<float>(kD) + eps)))[0];
++}
++inline void rotate(esimd::simd<float, kD> &x, esimd::simd<float, kD> &cs) SYCL_ESIMD_FUNCTION {
++  const esimd::simd<float, 64> a = x.select<64, 1>(0), b = x.select<64, 1>(64), c = cs.select<64, 1>(0), s = cs.select<64, 1>(64);
++  x.select<64, 1>(0) = a * c - b * s;
++  x.select<64, 1>(64) = b * c + a * s;
++}
++inline void put_i8(esimd::simd<float, kD> x, int8_t *dst, float *scale) SYCL_ESIMD_FUNCTION {
++  const float amax = esimd::hmax<float>(esimd::abs(x)), inv = amax > 0.f ? 127.f / amax : 0.f;
++  x = esimd::max(esimd::min(esimd::simd<float, kD>(x * inv), 127.f), -127.f);
++  const esimd::simd<int32_t, kD> xi = esimd::rnde<float, kD>(x);
++  esimd::simd<int8_t, kD> b = xi;
++  esimd::block_store<uint32_t, 32>(reinterpret_cast<uint32_t *>(dst), b.bit_cast_view<uint32_t>().read());
++  esimd::block_store<float, 1>(scale, esimd::simd<float, 1>(amax > 0.f ? amax / 127.f : 0.f));
++}
++}  // namespace
++
++sycl::event muse_rope_table(sycl::queue &q, int rows, const int32_t *pos_word, const float *inv_freq, float *cs) {
++  return q.parallel_for<MuseRopeTableK>(sycl::range<2>(static_cast<size_t>(rows), 64), [=](sycl::id<2> id) {
++    const float f = static_cast<float>(static_cast<int64_t>(pos_word[0]) + static_cast<int64_t>(id[0])) * inv_freq[id[1]];
++    cs[id[0] * kD + id[1]] = sycl::cos(f);
++    cs[id[0] * kD + 64 + id[1]] = sycl::sin(f);
++  });
++}
++
++sycl::event muse_qk_prep_pf(sycl::queue &q, const MuseQkPrepArgs &a) {
++  return q.parallel_for<MuseQkPrepPfK>(sycl::range<2>(static_cast<size_t>(a.rows), 5), [=](sycl::id<2> id) SYCL_ESIMD_KERNEL {
++    const int row = static_cast<int>(id[0]), j = static_cast<int>(id[1]);
++    const bf16 *src = a.qkvg + static_cast<size_t>(row) * a.ld;
++    esimd::simd<float, kD> cs;
++    const bool rope = a.rope_cs != nullptr;
++    if (rope) cs = esimd::block_load<float, kD>(a.rope_cs + static_cast<size_t>(row) * kD);
++    if (j < 4) {
++#pragma unroll 1
++      for (int h = j * 8; h < j * 8 + 8; ++h) {
++        esimd::simd<float, kD> x = esimd::block_load<bf16, kD>(src + h * kD);
++        x *= inv_rms(x, a.eps) * a.qk_scale;
++        if (rope) rotate(x, cs);
++        esimd::block_store<bf16, kD>(a.q + (static_cast<size_t>(row) * 32 + h) * kD, esimd::simd<bf16, kD>(x));
++      }
++      return;
++    }
++    const int64_t pos = static_cast<int64_t>(a.pos_word[0]) + row, pg = pos >> 6;
++    const int64_t page = static_cast<int64_t>(a.slot) * a.slot_pages + (a.ring_pages > 0 ? pg % a.ring_pages : pg);
++#pragma unroll 1
++    for (int kh = 0; kh < 2; ++kh) {
++      const size_t at = (static_cast<size_t>(page) * 2 + kh) * 64 + static_cast<size_t>(pos & 63);
++      esimd::simd<float, kD> k = esimd::block_load<bf16, kD>(src + (32 + kh) * kD);
++      k *= inv_rms(k, a.eps);
++      if (rope) rotate(k, cs);
++      put_i8(esimd::simd<float, kD>(esimd::simd<bf16, kD>(k)), a.k + at * kD, a.ks + at);
++      put_i8(esimd::simd<float, kD>(esimd::block_load<bf16, kD>(src + (34 + kh) * kD)), a.v + at * kD, a.vs + at);
++    }
++  });
++}
++}  // namespace xenithium::kernels
+diff --git a/src/kernels/gemm/qat_many.cpp b/src/kernels/gemm/qat_many.cpp
+index 002ee56..1d7dee9 100644
+--- a/src/kernels/gemm/qat_many.cpp
++++ b/src/kernels/gemm/qat_many.cpp
+@@ -2,15 +2,18 @@
+ //
+ // oneDNN needs its own weight layout, so every prompt chunk unpacked all 13 GB of weights first (4 s per 100K tokens), then ran a second matmul for the
+ // group offsets over a 163 MB fp32 result. Here one pass does it all, with qat_rows.cpp's arithmetic. A work-group = one Xe core at 256 GRF:
+-// GR x GC items, each RB x 8 rows by NS strips of 16 columns. The items of one row group share its activations and those of one column block its weights
++// GR x GC items, each 32 rows by 2 strips of 16 columns. dpas takes the 4-bit weights packed (less power than unpacking them), and the float work at the
++// end of a 256-weight group of one strip is placed between the multiplications of the other, where it costs nothing. The items of one row group share its activations and those of one column block its weights
+ // through L1. The activations are stored in the order they are read (row groups of 32), because loading them was the largest cost after the
+ // multiplications themselves: prefill runs at the power limit, so every load slows the clock.
+ #include <sycl/ext/intel/esimd.hpp>
+ 
++#include <cstdlib>
+ #include <functional>
+ #include <stdexcept>
+ 
+ #include "xenithium/kernels/gemm/qat_rows.hpp"
++#include "xenithium/kernels/gemm/strip4.hpp"
+ 
+ namespace xenithium::kernels {
+ namespace {
+@@ -18,92 +21,111 @@ namespace esimd = sycl::ext::intel::esimd;
+ namespace xmx = esimd::xmx;
+ constexpr auto kA = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<64>};
+ constexpr auto kC = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>};
+-template <int RB, int NS, int GR, int GC, bool B16>
++// bf16 rounding of a float vector, as float
++template <int N>
++inline esimd::simd<float, N> rb16(esimd::simd<float, N> v) SYCL_ESIMD_FUNCTION { return esimd::simd<float, N>(esimd::simd<sycl::ext::oneapi::bfloat16, N>(v)); }
++template <int N>
++inline esimd::simd<float, N> sigmoid(esimd::simd<float, N> v) SYCL_ESIMD_FUNCTION { return esimd::inv(esimd::simd<float, N>(1.f + esimd::exp(esimd::simd<float, N>(-v)))); }
++thread_local bool g_sw_ok = false, g_sw_done = false;
++template <int GR, int GC, int OUT, int CG>
+ class QatManyK;
+-template <int RB, int NS, int GR, int GC, bool B16>
++// OUT 0: fp32; 1: bf16; 2: the columns are gate | up and the output is up x swiglu(gate) in bf16, [m][n / 2] (an item's two strips are the same columns of both)
++// CG: a weight group (one scale and offset per column) is CG x 64 weights
++template <int GR, int GC, int OUT, int CG = 4>
+ sycl::event many(sycl::queue &q, int m, int n, int k, const int8_t *aq, const float *sa, const float *rsq, const uint8_t *w, const sycl::half *so, void *out, int ldc, int ahead) {
+-  const int ng = k / 256, strips = n / 16, rt = (m + GR * RB * 8 - 1) / (GR * RB * 8), ct = (strips + GC * NS - 1) / (GC * NS);
+-  return q.parallel_for<QatManyK<RB, NS, GR, GC, B16>>(
+-      sycl::nd_range<1>(static_cast<size_t>(rt) * ct * GR * GC, GR * GC),
++  constexpr int RB = 4, NS = 2, R = RB * 8, NA = OUT == 2 ? 1 : NS;  // NA: neighbouring strips per item
++  const int ng = k / (64 * CG), strips = OUT == 2 ? n / 32 : n / 16, rt = (m + GR * R - 1) / (GR * R), ct = (strips + GC * NA - 1) / (GC * NA);
++  return q.parallel_for<QatManyK<GR, GC, OUT, CG>>(
++      sycl::nd_range<1>(static_cast<size_t>(rt) * ct * GR * GC, GR * GC), 
+       [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+         const int grp = static_cast<int>(it.get_group(0)), lid = static_cast<int>(it.get_local_id(0));
+-        const int r0 = (grp % rt) * GR * RB * 8 + lid / GC * RB * 8, s0 = (grp / rt) * GC * NS + (lid % GC) * NS;
++        const int gr = lid / GC, gc = lid % GC;
++        const int r0 = (grp % rt) * GR * R + gr * R, s0 = (grp / rt) * GC * NA + gc * NA;
+         if (r0 >= m || s0 >= strips) return;
+-        const int n64 = k / 64;
+-        const bool lead = lid / GC == (GR >= GC ? (lid % GC) * (GR / GC) : (lid % GC) % GR);  // one item per column block prefetches the weights
+         const uint8_t *wp = w + static_cast<size_t>(s0) * 8 * k;
+         const sycl::half *sp = so + static_cast<size_t>(s0) * ng * 32;
+-        const size_t ws = static_cast<size_t>(8) * k;
+-        const int nsl = strips - s0 < NS ? strips - s0 : NS;
+-        auto pf = [&](int j) SYCL_ESIMD_FUNCTION {
++        const size_t sn = OUT == 2 ? strips : 1, ws = sn * 8 * k;  // the second strip
++        const int8_t *const ap = aq + static_cast<size_t>(r0) * k;  // [k / 64][even, odd][R rows][32]
++        const float *const sar = sa + static_cast<size_t>(r0) * ng, *const rsr = rsq + static_cast<size_t>(r0) * ng;
++        // a group of 256 k: weights 2 strips x 2 KB, shared by the GR items of a column block; activations 8 KB, shared by the GC items of a row block
++        auto pf = [&](int g) SYCL_ESIMD_FUNCTION {
++          const int gg = g < ng ? g : ng - 1;
+ #pragma unroll
+-          for (int s = 0; s < NS; ++s) if (s < nsl) esimd::prefetch<uint64_t, 64>(reinterpret_cast<const uint64_t *>(wp + s * ws + j * 512), kA);
+-        };
+-        const bool alead = lid % GC == 0;
+-        const int8_t *const ap = aq + static_cast<size_t>(r0) * k;  // [k / 64][even, odd][RB x 8 rows][32]
+-        auto pfa = [&](int j) SYCL_ESIMD_FUNCTION {
++          for (int x = 0; x < 8 / GR; ++x) {
++            const int e = (gr * (8 / GR) + x) & (2 * CG - 1);  // (no branch here: a single one costs the whole kernel 7 %)
++            esimd::prefetch<uint64_t, 64>(reinterpret_cast<const uint64_t *>(wp + (e & 1) * ws + gg * (CG * 512) + (e >> 1) * 512), kA);
++          }
+ #pragma unroll
+-          for (int x = 0; x < RB; ++x) esimd::prefetch<uint64_t, 64>(reinterpret_cast<const uint64_t *>(ap + static_cast<size_t>(j) * RB * 512 + x * 512), kA);
++          for (int x = 0; x < 4 * CG / GC; ++x) esimd::prefetch<uint64_t, 64>(reinterpret_cast<const uint64_t *>(ap + static_cast<size_t>(gg) * (CG * 64) * R + (gc * (4 * CG / GC) + x) * 512), kA);
+         };
+-        if (lead)
+ #pragma unroll 1
+-          for (int j = 0; j < ahead && j < n64; ++j) pf(j);
+-        esimd::simd<float, RB * NS * 128> acc(0.f);
++        for (int g = 0; g < ahead; ++g) pf(g);
++        esimd::simd<float, NS * R * 16> acc(0.f);
++        esimd::simd<int32_t, NS * R * 16> ia(0);
++        esimd::simd<float, 16> sc1(0.f), of1(0.f);  // strip 1's scales and the rows' of the group before
++        esimd::simd<float, R> sg1(0.f), rg1(0.f);
++        // rows [r, r + 4) of strip s: the group's integer sums -> acc
++        auto fl = [&](int s, int r, const esimd::simd<float, 16> &sc, const esimd::simd<float, 16> &of, const esimd::simd<float, R> &sg, const esimd::simd<float, R> &rg) SYCL_ESIMD_FUNCTION {
++#pragma unroll
++          for (int y = r; y < r + 4; ++y) {
++            esimd::simd<float, 16> f = ia.template select<16, 1>((s * R + y) * 16);
++            f *= static_cast<float>(sg[y]);
++            acc.template select<16, 1>((s * R + y) * 16) += f * sc + of * static_cast<float>(rg[y]);
++            ia.template select<16, 1>((s * R + y) * 16) = 0;
++          }
++        };
+ #pragma unroll 1
+         for (int g = 0; g < ng; ++g) {
+-          esimd::simd<int32_t, RB * NS * 128> ia(0);
+-#pragma unroll 1
+-          for (int c = 0; c < 4; ++c) {
+-            const int j = g * 4 + c;
+-            if (lead && j + ahead < n64) pf(j + ahead);
+-            if (alead && j + 2 < n64) pfa(j + 2);
+-            esimd::simd<uint64_t, RB * 64> ar;
++          pf(g + ahead);
++          const esimd::simd<float, R> sg = esimd::block_load<float, R>(sar + g * R, kC), rg = esimd::block_load<float, R>(rsr + g * R, kC);
++          esimd::simd<sycl::half, 32> so0 = esimd::block_load<sycl::half, 32>(sp + g * 32, kA), so1 = esimd::block_load<sycl::half, 32>(sp + (sn * ng + g) * 32, kA);
++          esimd::simd<float, 16> sc0 = esimd::simd<sycl::half, 16>(so0.select<16, 1>(0)), of0 = esimd::simd<sycl::half, 16>(so0.select<16, 1>(16));
++          of0 *= sc0;
+ #pragma unroll
+-            for (int x = 0; x < RB; ++x) ar.template select<64, 1>(x * 64) = esimd::block_load<uint64_t, 64>(reinterpret_cast<const uint64_t *>(ap + static_cast<size_t>(j) * RB * 512 + x * 512), kA);
+-            auto av = ar.template bit_cast_view<int8_t>();
++          for (int c = 0; c < CG; ++c) {
++            const int j = g * CG + c;
++            esimd::simd<int8_t, 2 * R * 32> ar;
++#pragma unroll
++            for (int x = 0; x < RB; ++x) {
++              esimd::simd<uint64_t, 64> t = esimd::block_load<uint64_t, 64>(reinterpret_cast<const uint64_t *>(ap + static_cast<size_t>(j) * 64 * R + x * 512), kA);
++              ar.template select<512, 1>(x * 512) = t.bit_cast_view<int8_t>();
++            }
+ #pragma unroll
+             for (int s = 0; s < NS; ++s) {
+-              if (s >= nsl) continue;
+               esimd::simd<uint64_t, 64> rw = esimd::block_load<uint64_t, 64>(reinterpret_cast<const uint64_t *>(wp + s * ws + j * 512), kA);
+-              esimd::simd<uint32_t, 128> raw = rw.bit_cast_view<uint32_t>();
+-              esimd::simd<uint32_t, 128> hi = (raw >> 4) & 0x0f0f0f0fu;
+-              raw &= 0x0f0f0f0fu;
+-              const esimd::simd<uint8_t, 512> b0 = raw.bit_cast_view<uint8_t>(), b1 = hi.bit_cast_view<uint8_t>();
+-#pragma unroll
+-              for (int rb = 0; rb < RB; ++rb) {
+-                esimd::simd<int32_t, 128> x = ia.template select<128, 1>((s * RB + rb) * 128);
+-                x = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, int8_t>(x, b0, esimd::simd<int8_t, 256>(av.template select<256, 1>(rb * 256)));
+-                x = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, int8_t>(x, b1, esimd::simd<int8_t, 256>(av.template select<256, 1>(RB * 256 + rb * 256)));
+-                ia.template select<128, 1>((s * RB + rb) * 128) = x;
+-              }
+-            }
+-          }
+-          const esimd::simd<float, RB * 8> sag = esimd::block_load<float, RB * 8>(sa + static_cast<size_t>(r0) * ng + g * RB * 8, kC);
+-          const esimd::simd<float, RB * 8> rsg = esimd::block_load<float, RB * 8>(rsq + static_cast<size_t>(r0) * ng + g * RB * 8, kC);
++              esimd::simd<uint8_t, 512> b = rw.bit_cast_view<uint8_t>();
+ #pragma unroll
+-          for (int s = 0; s < NS; ++s) {
+-            if (s >= nsl) continue;
+-            esimd::simd<sycl::half, 32> soh = esimd::block_load<sycl::half, 32>(sp + (static_cast<size_t>(s) * ng + g) * 32, kA);
+-            const esimd::simd<float, 16> sc = esimd::simd<sycl::half, 16>(soh.select<16, 1>(0));
+-            esimd::simd<float, 16> of = esimd::simd<sycl::half, 16>(soh.select<16, 1>(16));
+-            of *= sc;
+-#pragma unroll
+-            for (int r = 0; r < RB * 8; ++r) {
+-              esimd::simd<float, 16> f = ia.template select<16, 1>((s * RB * 8 + r) * 16);
+-              f *= static_cast<float>(sag[r]);
+-              acc.template select<16, 1>((s * RB * 8 + r) * 16) += f * sc + of * static_cast<float>(rsg[r]);
++              for (int h = 0; h < 2; ++h)
++#pragma unroll
++                for (int rb = 0; rb < RB; ++rb) {
++                  esimd::simd<int32_t, 128> x = ia.template select<128, 1>((s * RB + rb) * 128);
++                  x = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, int8_t, xmx::dpas_argument_type::u4, xmx::dpas_argument_type::s8>(x, esimd::simd<uint8_t, 256>(b.template select<256, 1>(h * 256)), esimd::simd<int8_t, 256>(ar.template select<256, 1>((h * RB + rb) * 256)));
++                  ia.template select<128, 1>((s * RB + rb) * 128) = x;
++                  if (s == 0 && c == 0) fl(1, (h * RB + rb) * 4, sc1, of1, sg1, rg1);
++                  if (s == 1 && c == CG - 1) fl(0, (h * RB + rb) * 4, sc0, of0, sg, rg);
++                }
+             }
+           }
++          sg1 = sg, rg1 = rg;
++          sc1 = esimd::simd<sycl::half, 16>(so1.select<16, 1>(0)), of1 = esimd::simd<sycl::half, 16>(so1.select<16, 1>(16));
++          of1 *= sc1;
+         }
+ #pragma unroll
+-        for (int r = 0; r < RB * 8; ++r) {
++        for (int y = 0; y < R; y += 4) fl(1, y, sc1, of1, sg1, rg1);
++#pragma unroll
++        for (int r = 0; r < R; ++r) {
+           if (r0 + r >= m) continue;
++          if constexpr (OUT == 2) {
++            const esimd::simd<float, 16> gv = rb16<16>(acc.template select<16, 1>(r * 16)), uv = rb16<16>(acc.template select<16, 1>((R + r) * 16));
++            const esimd::simd<float, 16> f = rb16<16>(gv * sigmoid<16>(gv)) * uv;
++            esimd::block_store<sycl::ext::oneapi::bfloat16, 16>(static_cast<sycl::ext::oneapi::bfloat16 *>(out) + static_cast<size_t>(r0 + r) * ldc + s0 * 16, esimd::simd<sycl::ext::oneapi::bfloat16, 16>(f));
++            continue;
++          }
+ #pragma unroll
+           for (int s = 0; s < NS; ++s) {
+-            if (s >= nsl) continue;
+             const size_t at = static_cast<size_t>(r0 + r) * ldc + (s0 + s) * 16;
+-            esimd::simd<float, 16> f = acc.template select<16, 1>((s * RB * 8 + r) * 16);
+-            if constexpr (B16) {
++            esimd::simd<float, 16> f = acc.template select<16, 1>((s * R + r) * 16);
++            if constexpr (OUT == 1) {
+               esimd::simd<uint32_t, 16> u = f.template bit_cast_view<uint32_t>();
+               u += 0x7fffu + ((u >> 16) & 1u);
+               esimd::simd<uint16_t, 16> o = u.template bit_cast_view<uint16_t>().template select<16, 2>(1);
+@@ -116,11 +138,6 @@ sycl::event many(sycl::queue &q, int m, int n, int k, const int8_t *aq, const fl
+       });
+ }
+ 
+-// bf16 rounding of a float vector, as float
+-template <int N>
+-inline esimd::simd<float, N> rb16(esimd::simd<float, N> v) SYCL_ESIMD_FUNCTION { return esimd::simd<float, N>(esimd::simd<sycl::ext::oneapi::bfloat16, N>(v)); }
+-template <int N>
+-inline esimd::simd<float, N> sigmoid(esimd::simd<float, N> v) SYCL_ESIMD_FUNCTION { return esimd::inv(esimd::simd<float, N>(1.f + esimd::exp(esimd::simd<float, N>(-v)))); }
+ // one row's 256 activations -> int8 codes in the row-group layout, scale and scaled sum (the arithmetic of onednn_qat_g256_quant_rowsum)
+ inline void quant256(const esimd::simd<float, 256> &x, int r, int g, int k, int8_t *aq, float *sa, float *rsq) SYCL_ESIMD_FUNCTION {
+   const float amax = esimd::hmax<float>(esimd::abs(x)), s = amax > 0.f ? amax / 127.f : 0.f, inv = amax > 0.f ? 127.f / amax : 0.f;
+@@ -132,12 +149,14 @@ inline void quant256(const esimd::simd<float, 256> &x, int r, int g, int k, int8
+ #pragma unroll
+   for (int j = 0; j < 4; ++j) {
+     int8_t *d = aq + qat_many_at(r, g * 256 + j * 64, k);
+-    esimd::simd<int8_t, 32> ev = c.select<32, 2>(j * 64), od = c.select<32, 2>(j * 64 + 1);
++    esimd::simd<int8_t, 32> ev = c.select<32, 1>(j * 64), od = c.select<32, 1>(j * 64 + 32);
+     esimd::block_store<uint32_t, 8>(reinterpret_cast<uint32_t *>(d), ev.bit_cast_view<uint32_t>().read());
+     esimd::block_store<uint32_t, 8>(reinterpret_cast<uint32_t *>(d + 32 * kQatRG), od.bit_cast_view<uint32_t>().read());
+   }
+ }
+ class QatManySwigluK;
++class QatManyQuantK;
++class StripManyQuantK;
+ class QatManyGateK;
+ }  // namespace
+ 
+@@ -157,7 +176,19 @@ sycl::event qat_many_swiglu(sycl::queue &q, const uint16_t *gu, int inter, int r
+   });
+ }
+ 
+-sycl::event qat_many_gate(sycl::queue &q, const sycl::ext::oneapi::bfloat16 *attn, const float *gate, int rows, int cols, int ld_gate, int8_t *aq, float *sa, float *rsq) {
++sycl::event qat_many_quant(sycl::queue &q, const uint16_t *x_b16, int k, int rows, int8_t *aq, float *sa, float *rsq) {
++  const int ng = k / 256;
++  return q.parallel_for<QatManyQuantK>(sycl::range<2>(static_cast<size_t>(rows), static_cast<size_t>(ng)), [=](sycl::id<2> id) SYCL_ESIMD_KERNEL {
++    using B = sycl::ext::oneapi::bfloat16;
++    const int r = static_cast<int>(id[0]), g = static_cast<int>(id[1]);
++    esimd::simd<float, 256> x;
++#pragma unroll
++    for (int j = 0; j < 2; ++j) x.template select<128, 1>(j * 128) = esimd::simd<float, 128>(esimd::block_load<B, 128>(reinterpret_cast<const B *>(x_b16) + static_cast<size_t>(r) * k + g * 256 + j * 128));
++    quant256(x, r, g, k, aq, sa, rsq);
++  });
++}
++
++sycl::event qat_many_gate(sycl::queue &q, const sycl::ext::oneapi::bfloat16 *attn, const float *gate, int rows, int cols, int ld_gate, int8_t *aq, float *sa, float *rsq, bool gate_b16) {
+   const int ng = cols / 256;
+   return q.parallel_for<QatManyGateK>(sycl::range<2>(static_cast<size_t>(rows), static_cast<size_t>(ng)), [=](sycl::id<2> id) SYCL_ESIMD_KERNEL {
+     using B = sycl::ext::oneapi::bfloat16;
+@@ -166,7 +197,10 @@ sycl::event qat_many_gate(sycl::queue &q, const sycl::ext::oneapi::bfloat16 *att
+ #pragma unroll
+     for (int j = 0; j < 4; ++j) {
+       const esimd::simd<float, 64> a = esimd::block_load<B, 64>(attn + static_cast<size_t>(r) * cols + g * 256 + j * 64);
+-      const esimd::simd<float, 64> gv = rb16<64>(esimd::block_load<float, 64>(gate + static_cast<size_t>(r) * ld_gate + g * 256 + j * 64));
++      const size_t at = static_cast<size_t>(r) * ld_gate + g * 256 + j * 64;
++      esimd::simd<float, 64> gv;
++      if (gate_b16) gv = esimd::block_load<B, 64>(reinterpret_cast<const B *>(gate) + at);
++      else gv = rb16<64>(esimd::block_load<float, 64>(gate + at));
+       x.template select<64, 1>(j * 64) = rb16<64>(a * rb16<64>(sigmoid<64>(gv)));
+     }
+     quant256(x, r, g, cols, aq, sa, rsq);
+@@ -174,7 +208,45 @@ sycl::event qat_many_gate(sycl::queue &q, const sycl::ext::oneapi::bfloat16 *att
+ }
+ 
+ sycl::event qat_many_gemm(sycl::queue &q, int m, int n, int k, const int8_t *aq, const float *sa, const float *rsq, const uint8_t *w, const sycl::half *so, void *out, int ldc, bool b16) {
+-  if (m < 1 || n % 16 || k % 256) throw std::invalid_argument("qat_many_gemm: n % 16, k % 256");
+-  return b16 ? many<4, 2, 4, 8, true>(q, m, n, k, aq, sa, rsq, w, so, out, ldc, 4) : many<4, 2, 4, 8, false>(q, m, n, k, aq, sa, rsq, w, so, out, ldc, 4);
++  if (m < 1 || n % 32 || k % 256) throw std::invalid_argument("qat_many_gemm: n % 32, k % 256");
++  const bool sw = b16 && g_sw_ok && n % 64 == 0;
++  g_sw_ok = false, g_sw_done = sw;
++  if (sw) return many<8, 4, 2>(q, m, n, k, aq, sa, rsq, w, so, out, n / 2, 1);
++  return b16 ? many<8, 4, 1>(q, m, n, k, aq, sa, rsq, w, so, out, ldc, 1) : many<8, 4, 0>(q, m, n, k, aq, sa, rsq, w, so, out, ldc, 1);
++}
++void strip4_many(sycl::queue &q, int m, const Strip4 &w, const int8_t *aq, const float *sa, const float *rsq, void *out, bool b16) {
++  if (m < 1 || !w.valid() || w.n % 32 || w.k % 128) throw std::invalid_argument("strip4_many: n % 32, k % 128");
++  if (b16) many<8, 4, 1, 2>(q, m, w.n, w.k, aq, sa, rsq, w.w, w.so, out, w.n, 2);
++  else many<8, 4, 0, 2>(q, m, w.n, w.k, aq, sa, rsq, w.w, w.so, out, w.n, 2);
++}
++void strip4_many_quant(sycl::queue &q, int m, int k, const sycl::ext::oneapi::bfloat16 *x, int8_t *aq, float *sa, float *rsq) {
++  const int ng = k / 128;
++  q.parallel_for<StripManyQuantK>(sycl::range<2>(static_cast<size_t>(m), static_cast<size_t>(ng)), [=](sycl::id<2> id) SYCL_ESIMD_KERNEL {
++    const int r = static_cast<int>(id[0]), g = static_cast<int>(id[1]);
++    const esimd::simd<float, 128> f = esimd::block_load<sycl::ext::oneapi::bfloat16, 128>(x + static_cast<size_t>(r) * k + g * 128);
++    const float amax = esimd::hmax<float>(esimd::abs(f)), s = amax > 0.f ? amax / 127.f : 0.f, inv = amax > 0.f ? 127.f / amax : 0.f;
++    esimd::simd<int32_t, 128> v = esimd::rnde<float, 128>(f * inv);
++    esimd::simd<int8_t, 128> o = v;
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++      esimd::simd<int8_t, 32> p = o.select<32, 1>(j * 32);
++      esimd::block_store<uint32_t, 8>(reinterpret_cast<uint32_t *>(aq + qat_many_at(r, g * 128 + j * 32, k)), p.bit_cast_view<uint32_t>().read());
++    }
++    const size_t at = qat_many_sat(r, g, ng);
++    sa[at] = s, rsq[at] = s * static_cast<float>(esimd::reduce<int32_t>(v, std::plus<>()));
++  });
++}
++void qat_many_allow_bf16(int m) {
++  static const bool on = [] { const char *e = std::getenv("XEN_QAT_MANY_B16"); return !e || !*e || std::atoi(e) != 0; }();
++  if (on && qat_many_use(m)) qat_rows_allow_bf16();
++}
++void qat_many_allow_swiglu() {
++  static const bool on = [] { const char *e = std::getenv("XEN_QAT_MANY_SWIGLU"); return !e || !*e || std::atoi(e) != 0; }();
++  g_sw_ok = on;
++}
++bool qat_many_swiglu_done() {
++  const bool d = g_sw_done;
++  g_sw_ok = g_sw_done = false;
++  return d;
+ }
+ }  // namespace xenithium::kernels
+diff --git a/src/kernels/residual/muse_pair_norm.cpp b/src/kernels/residual/muse_pair_norm.cpp
+index 7e2efc0..0898694 100644
+--- a/src/kernels/residual/muse_pair_norm.cpp
++++ b/src/kernels/residual/muse_pair_norm.cpp
+@@ -165,7 +165,7 @@ sycl::event launch_fused(
+     int ng_pad,
+     const uint8_t *lane_own,
+     const uint8_t *lane_peer) {
+-  constexpr bool kHasWire = (WIRE_MODE != 0 && WIRE_MODE != 4);
++  constexpr bool kHasWire = (WIRE_MODE != 0 && WIRE_MODE != 4 && WIRE_MODE != 5);  // 5: no wire, part holds bf16 (qat_many)
+   const int ng = n / kGroupCols;
+   const bool many = DO_QAT && qat_many_use(rows), dec = many || (DO_QAT && qat_rows_use(rows));
+   uint32_t *const wire_inbox = (kHasWire && !QUAD) ? wire->inbox : nullptr;
+@@ -328,7 +328,9 @@ sycl::event launch_fused(
+           // TP1 (no wire): round fp32 partial -> bf16 (matches post_norm_add_rmsnorm bf16_round).
+ #pragma unroll
+           for (int ch = 0; ch < kChunksPerGroup; ++ch) {
+-            esimd::simd<float, kChunk> pf = esimd::block_load<float, kChunk>(part + base + ch * kChunk);
++            esimd::simd<float, kChunk> pf;
++            if constexpr (WIRE_MODE == 5) pf = esimd::block_load<bf16, kChunk>(reinterpret_cast<const bf16 *>(part) + base + ch * kChunk);
++            else pf = esimd::block_load<float, kChunk>(part + base + ch * kChunk);
+             if (lane_own) pf += esimd::block_load<float, kChunk>(reinterpret_cast<const float *>(lane_own) + base + ch * kChunk);  // the GEMM's second partial sum
+             const esimd::simd<bf16, kChunk> ob = pf;
+             o_bf16.template select<kChunk, 1>(ch * kChunk) = ob;
+@@ -428,12 +430,12 @@ sycl::event launch_fused(
+             qv = esimd::min<float, kChunk>(esimd::max<float, kChunk>(qv, esimd::simd<float, kChunk>(-127.0f)),
+                                            esimd::simd<float, kChunk>(127.0f));
+             esimd::simd<int8_t, kChunk> qb = esimd::convert<int8_t>(esimd::convert<int32_t>(qv));
+-            if (dec) {  // even k first, then odd k (qat_rows.hpp)
++            if (dec) qsum += qv;
++            if (dec && !many) {  // even k first, then odd k (qat_rows.hpp)
+               esimd::simd<int8_t, kChunk> qp;
+               qp.template select<kChunk / 2, 1>(0) = qb.template select<kChunk / 2, 2>(0);
+               qp.template select<kChunk / 2, 1>(kChunk / 2) = qb.template select<kChunk / 2, 2>(1);
+               qb = qp;
+-              qsum += qv;
+             }
+             if (many) {
+               int8_t *const d0 = qat_aq + qat_many_at(row, c0 + ch * kChunk, n);
+@@ -536,6 +538,9 @@ sycl::event muse_pair_post_norm_rmsnorm_qat(
+     return dispatch_out<1, false>(q, part, wire, parity, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered,
+                                   xn_out, qat_aq, qat_sa, qat_rs, ng_pad);
+   }
++  if (qat_many_use(rows) && qat_rows_bf16())
++    return dispatch_out<5, false>(q, part, nullptr, 0, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered,
++                                  xn_out, qat_aq, qat_sa, qat_rs, ng_pad);
+   return dispatch_out<0, false>(q, part, nullptr, 0, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered,
+                                 xn_out, qat_aq, qat_sa, qat_rs, ng_pad, reinterpret_cast<const uint8_t *>(qat_rows_second()));
+ }
+diff --git a/tools/muse-engine/main.cpp b/tools/muse-engine/main.cpp
+index c09456f..3fc845f 100644
+--- a/tools/muse-engine/main.cpp
++++ b/tools/muse-engine/main.cpp
+@@ -72,7 +72,7 @@ void run_score(muse::EngineModel &m, const std::string &path, int from, int rows
+   auto t0 = now();
+   m.begin(0);
+   const int base = sweep.empty() ? from : from / 64 * 64;  // --score-sweep cut[:units],..: one prefill, one snapshot, a pass per setting
+-  for (int at = 0; at < base; at += chunk) m.prefill(0, t.data() + at, std::min(chunk, base - at), -1);
++  for (int at = 0; at < base; at += chunk) m.prefill(0, t.data() + at, std::min(chunk, base - at), at + chunk < base ? t[static_cast<size_t>(at + chunk)] : -1);
+   const int snap = sweep.empty() ? -1 : m.snap_save(0);
+   std::vector<std::string> sets;
+   for (size_t at = 0; at <= sweep.size();) {
+@@ -201,9 +201,7 @@ void run_pftime(muse::EngineModel &m, const std::string &depths, int reps) {
+     for (int i = 0; i < reps + 2; ++i) {
+       m.debug_set_pos(0, P / 64 * 64);
+       const auto t0 = now();
+-      m.prefill(0, pr.data(), ch, -1);
+-      std::vector<float> row;
+-      m.prefill_logits(row);
++      m.prefill(0, pr.data(), ch, pr[0]);  // a chunk in the middle of a prompt
+       if (i >= 2) t.push_back(std::chrono::duration<double, std::milli>(now() - t0).count());
+     }
+     std::sort(t.begin(), t.end());

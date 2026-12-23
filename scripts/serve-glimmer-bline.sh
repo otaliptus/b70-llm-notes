@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Muse Glimmer 1.5 30B (Meta's official INT4 QAT weights) on one Intel Arc Pro B70 with B-Line + patches/0065 and 0066.
+# Muse Glimmer 1.5 30B (Meta's official INT4 QAT weights) on one Intel Arc Pro B70 with B-Line + patches/0065-0067.
 # See docs/21-muse-glimmer-bline.md. Text only, one request at a time, up to 128K of context.
 #
 #   serve-glimmer-bline.sh | serve-glimmer-bline.sh stop
 #
 # Required env:
-#   BLINE_DIR    B-Line checkout (013c4c7 + patches 0065 and 0066), built in BLINE_DIR/build
+#   BLINE_DIR    B-Line checkout (013c4c7 + patches 0065-0067), built in BLINE_DIR/build
 #   API_KEY_FILE file with the API key (the server does not start without one)
 #   MODELS_DIR   holds qat-pack/ (make-glimmer-pack.py) and dblaze-p8/ (nxtlvltech/Muse-Glimmer-1.5-30B-B-Line-DBlaze-P8)
 # Optional env:

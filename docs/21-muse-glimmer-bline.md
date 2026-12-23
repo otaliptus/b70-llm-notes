@@ -1,8 +1,9 @@
-# Muse Glimmer 1.5 30B at 100K context on one Arc Pro B70 (B-Line + patches 0065 and 0066)
+# Muse Glimmer 1.5 30B at 100K context on one Arc Pro B70 (B-Line + patches 0065-0067)
 
 Goal: 150 tok/s decode at ~100K tokens of context without losing accuracy. **Result: 144.6 tok/s pooled. The goal was not met.**
-llama.cpp on the same tasks makes 58.2. Patch 0066 (same day) is about prefill: a cold 100K prompt in 42-44 s instead of 60-64, see
-[Prefill](#prefill-patch-0066). The decode numbers below were measured with 0065 alone.
+llama.cpp on the same tasks makes 58.2. Patches 0066 and 0067 (same day) are about prefill: a cold 100K prompt in 34.5-36 s instead
+of 60-64, see [Prefill](#prefill-patch-0066) and [Prefill, second round](#prefill-second-round-patch-0067). The decode numbers below were
+measured with 0065 alone; the later patches do not change decode speed.
 
 - Model: Meta's official INT4 QAT release (4-bit codes, group 256, fractional offsets), 29.6B dense, 52 layers.
 - Engine: [B-Line](https://github.com/nxtlvlyt/b-line) `013c4c7` (Apache-2.0) with
@@ -29,7 +30,7 @@ seeds and the measure were written down before each B-Line benchmark.
   run and at 107.4 over 18 runs.
 - Median step at 100K: 52.7 -> 38.2 ms.
 - Cold prefill of a 100K prompt with 0065 alone: 60-64 s. Unmodified B-Line 55-59 s, so 0065 makes prefill about 8 % slower (the weights
-  are unpacked for oneDNN per chunk). llama.cpp 88-92 s. Patch 0066 below brings it to 42-44 s.
+  are unpacked for oneDNN per chunk). llama.cpp 88-92 s. Patches 0066 and 0067 below bring it to 34.5-36 s.
 
 ## Accuracy
 
@@ -72,6 +73,54 @@ and the old build moves by 0.06 there when only the chunk size changes.
 No gain: chunks of 2,048 rows, offsets through a BF16 systolic pass, other prefetch distances. Switches: `XEN_QAT_MANY=0` and
 `XEN_MUSE_PF_ATTN=0` go back to the kernels of 0065 (bit-identical results).
 
+## Prefill, second round (patch 0067)
+
+| | 0065 | + 0066 | + 0067 |
+|---|---:|---:|---:|
+| engine alone, prose, 102,456 tokens | 61.9 s | 42.9 s | **35.5 s** (2,885 tok/s) |
+| engine alone, code, 98,767 tokens | 59.2 s | 41.3 s | **34.1 s** (2,898 tok/s) |
+| server, cold prompt, time to first token (98.8K / 99.6K / 102.6K tokens) | 60-64 s | 41.8 / 42.2 / 43.9 s | **34.5 / 34.9 / 36.2 s** |
+| decode step at 100K, 8 / 24 rows | | 36.3 / 40.8 ms | 36.2 / 40.8 ms |
+
+One run per cell. Decode is unchanged.
+
+What helped, mean time of a 1,024-row chunk at 4K, 50K and 100K:
+
+1. **Attention without an overflow check, instructions interleaved: 414 -> 387 ms.** The systolic unit and the ALUs of a core overlap only when
+   their instructions alternate inside one thread. Queries and keys are RMS-normalised here, so exp(score) fits plain fp32, and the rare rescale
+   branch that split the loop could go.
+2. **Matrix kernel on packed 4-bit operands, no branch in the loop: -> 366 ms.** `dpas` takes the u4 weights as they are, which costs less
+   power than unpacking. One `if` that is never taken costs 7 %.
+3. **The last layer stops after its keys and values** when more prompt follows: -> 354 ms.
+4. **The matrix kernel applies the MLP's activation, and all outputs are BF16** (every reader rounded them to BF16 first): -> 342 ms.
+5. The drafter's pass over the prompt uses its 4-bit weights: -> 339 ms.
+
+### Accuracy, including a failed check
+
+The limit was: at most 1 % worse NLL. After ~100K tokens (640 scored tokens per text) 0067 against the unpatched prefill of 0065: prose
+-0.003 +- 0.004 nats, code +0.000 +- 0.002.
+
+At short context the first version **failed**. It also had a faster decode attention (`muse_glob2.cpp`). Six sections of source code, scored
+after 4,100 tokens, 86,016 tokens in all, each with chunk sizes 1,024 and 700, NLL (errors from 2,048-token blocks):
+
+| | against 0065 + 0066 | against 0065 |
+|---|---:|---:|
+| with the new decode attention | +1.00 +- 0.58 % (just over the limit) | +0.48 +- 0.19 % |
+| **as published, old decode attention** | **+0.68 +- 0.43 %** | **+0.16 +- 0.15 %** |
+
+- The first three sections alone had given +1.31 % for the first version. The other three were added after that result, with the rule for all six
+  written down first. One of the six is nearly pure repetition and tells little.
+- 0066 against itself with chunk size 700 instead of 1,024 moves by -0.8, +1.0, -3.5, +0.2 and -0.4 % on the five useful sections (12-16K tokens
+  each), so differences of this size are near what the test can resolve. **A loss of a few tenths of a percent at short context cannot be ruled out.**
+- Compared directly with a double-precision reference (48 cases), the old and new decode attention have the same error (1.06 %), so the new
+  one is probably not the cause. It stays off because the rule was set before the test. `XEN_MUSE_GLOB=2` turns it on: median step
+  38.5 -> 36.6 ms at 100K, pooled speed over 22 runs each 151.2 -> 153.4 tok/s (+1.4 %, 95 % interval -7 to +9 %: not separable). Those runs
+  also used a step-time table fitted to it, which is not in the patch (`draft_tree.hpp`: t0 = 32.3, 33.6, 34.9, 36.0; t1 = 1.5, 2.2, 3.7, 4.3).
+- The published version was not scored on prose at short context. The first version was: +0.43 +- 0.43 % against 0066 over 16,384 tokens.
+
+No gain: two staging banks in the prompt attention, chunks of 2,048 rows, prefetch variants, skipping the accumulator clear.
+Switches: `XEN_MUSE_PF_KV_ONLY=0`, `XEN_QAT_MANY_SWIGLU=0`, `XEN_QAT_MANY_B16=0`, `XEN_DFLASH_PF_STRIP=0`.
+
 ## What made decode faster
 
 1. **Weights in contiguous strips, scale and offset applied in the same pass** (`qat_rows.cpp`). Every matrix read runs at about 90 % of the
@@ -108,6 +157,7 @@ task can be wrong by half: speed follows how predictable the sampled text is.
 git clone https://github.com/nxtlvlyt/b-line && cd b-line && git checkout 013c4c7
 git apply ../b70-llm-notes/patches/0065-b-line-muse-glimmer-100k-decode.patch
 git apply ../b70-llm-notes/patches/0066-b-line-muse-glimmer-prefill.patch
+git apply ../b70-llm-notes/patches/0067-b-line-muse-glimmer-prefill-2.patch
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=icpx && cmake --build build --target bline-server
 # weights: codes from the official Q4_K GGUF, scales / offsets / norms from meta-models/Muse-Glimmer-1.5-30B-INT4, checked against it
 PYTHONPATH=llama.cpp/gguf-py python3 scripts/make-glimmer-pack.py $MODELS_DIR/qat-pack Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
