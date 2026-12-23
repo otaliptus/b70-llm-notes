@@ -1,0 +1,3284 @@
+diff --git a/include/xenithium/arch/common/dflash.hpp b/include/xenithium/arch/common/dflash.hpp
+index fc6feac..99663b6 100644
+--- a/include/xenithium/arch/common/dflash.hpp
++++ b/include/xenithium/arch/common/dflash.hpp
+@@ -33,6 +33,8 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstdint>
+ #include <functional>
+ #include <limits>
+@@ -43,6 +45,8 @@
+ #include <string_view>
+ #include <vector>
+ 
++#include "xenithium/kernels/gemm/strip4.hpp"
++#include "xenithium/arch/common/draft_tree.hpp"
+ #include "xenithium/arch/common/dflash_plan.hpp"
+ #include "xenithium/arch/common/lm_mat.hpp"
+ #include "xenithium/kernels/gemm/dense.hpp"
+@@ -84,6 +88,7 @@ struct DFlashTarget {
+   std::vector<int64_t> eos;
+   std::vector<const sycl::ext::oneapi::bfloat16 *> embed;
+   std::vector<LmMat> lm;
++  const uint8_t *strip_head = nullptr;  // one card: the int4 lm_head in qat_rows.hpp's strip layout
+   // A target whose embedding is not a bf16 table (arch flint's 8-bit affine one) hands its own gather instead: (queue,
+   // card, ids (pinned host), rows, out bf16 [rows][hidden]); submits only (recorded into the pass graphs). Set = embed
+   // unused.
+@@ -224,6 +229,46 @@ class DFlash {
+   // selector's candidates of score x inv_t + util::gumbel(key, pos + j, token), the noise of the target's draw at that
+   // output position (core::Sampler::draft_noise); inv_t 0 = the argmax pick (greedy requests, bit for bit).
+   void set_noise(int slot, uint64_t key, uint64_t pos, float inv_t);
++  // XEN_DFLASH_DUMP=FILE (offline tree studies, slow): every one-sequence tree pass (its rows' 128 best logits and selector vectors, the
++  // noise, the tree) and the tokens each step commits
++  void dump_tokens(const int32_t *t, int n);
++  // the host tree's text: a request's prompt (HostDraftTree::begin) and the tokens each step commits
++  void text_begin(const int32_t *t, size_t n) {
++    text_log(1, t, static_cast<int>(n));
++    sub_begin(t, n);
++    if (htree_) htree_->begin(t, n);
++  }
++  // XEN_TEXT_LOG=FILE: int32 {1, n, prompt ids} per request, {2, n, ids} per committed step (training data for the drafter)
++  static void text_log(int32_t kind, const int32_t *t, int n) {
++    static std::FILE *f = [] { const char *e = std::getenv("XEN_TEXT_LOG"); return e && *e ? std::fopen(e, "ab") : nullptr; }();
++    if (!f) return;
++    const int32_t h[2] = {kind, n};
++    std::fwrite(h, 4, 2, f), std::fwrite(t, 4, static_cast<size_t>(n), f), std::fflush(f);
++  }
++  void text_tops(int rows, int ntop, const int32_t *ids, const float *lps);  // before text_picks: the target's best tokens and log p per verified row
++  void text_picks(int rows, const int32_t *tokens, const int *parents, const int32_t *picks);
++  void text_commit(const int32_t *t, int n) {
++    text_log(2, t, n);
++    sub_add(t, n);
++    if (htree_) htree_->commit(t, n);
++  }
++  // A smaller draft vocabulary for the host-grown tree (XEN_DFLASH_VOCAB=FILE: int32 token ids, most frequent first; XEN_DFLASH_VOCAB_N columns,
++  // the last XEN_DFLASH_VOCAB_CTX of them refilled with the tokens of the current prompt and text): a copy of those columns of the head.
++  struct SubHead {
++    int n = 0, ctx = 0, next = 0;
++    uint8_t *w = nullptr;
++    sycl::half *so = nullptr;
++    int8_t *aq = nullptr;
++    float *sa = nullptr;
++    bf16 *rs = nullptr;
++    std::vector<int32_t> tok, col;       // column -> token, token -> column (-1: not in it)
++    int32_t *up_src = nullptr, *up_dst = nullptr;  // pinned lists of the last update
++  } sub_;
++  void sub_init();
++  void sub_begin(const int32_t *t, size_t n);
++  void sub_add(const int32_t *t, int n);
++  void sub_put(int count);
++  void dump_pass(const Seg &g, int block_rows, const std::vector<int32_t> &drafts, const std::vector<int> &par);
+   // A prefill chunk's m rows at pos0 .. pos0 + m - 1 of the slot into the context, from prefill_features. The caller lends
+   // its chunk buffers: t / tn bf16 [m][hidden], part fp32 [m][hidden], ykv fp32 [m][>= 2 hkv x 128], the rows wire + parity.
+   struct Lend {
+@@ -286,6 +331,8 @@ class DFlash {
+   struct Layer {
+     const bf16 *in_ln = nullptr, *post_ln = nullptr, *qn = nullptr, *kn = nullptr, *abase = nullptr, *mbase = nullptr;
+     kernels::DenseWeights kv, aproj, mproj;
++    kernels::Strip4 saproj, smproj, skv;  // XEN_DFLASH_STRIP >= 2
++    kernels::Strip4 sgu;        // gate | up in the strip layout (XEN_DFLASH_STRIP): then swiglu runs as its own launch
+     LmMat q, o, gate_up, down;  // int8 / bf16 dense tiles, or int4 (DFlashOptions::dense_bytes 4)
+     kernels::DenseWeights bread, bwrite;  // DSpine: the bridge's read R_l [code][hidden] and write W_l [hidden][rank] (bf16)
+     kernels::DfRing ring;
+@@ -297,6 +344,9 @@ class DFlash {
+     bf16 *feat_step = nullptr, *feat_pf = nullptr;
+     bf16 *feat_save = nullptr;  // the verify's feature rows, kept while they are re-laid
+     float *part = nullptr, *dyn = nullptr, *yq = nullptr, *ykv_b = nullptr, *ykv_c = nullptr, *apart = nullptr, *gu = nullptr, *logits = nullptr, *hp = nullptr;
++    kernels::Strip4 sfc;        // XEN_DFLASH_STRIP >= 2
++    int8_t *s_aq = nullptr;     // strip4_quant's output for the matrix being multiplied
++    float *s_sa = nullptr, *s_rsq = nullptr;
+     float *silu = nullptr;  // kernels::swiglu_table (int4 gate | up: swiglu in the GEMM's epilogue)
+     bf16 *t = nullptr, *tn = nullptr, *res = nullptr, *xn = nullptr, *xc = nullptr, *mix = nullptr, *mlp = nullptr, *hout = nullptr;
+     bf16 *qb = nullptr, *kb = nullptr, *vb = nullptr, *attn = nullptr, *h = nullptr;
+@@ -355,6 +405,7 @@ class DFlash {
+   std::vector<LmMat> head_w_;  // the draft vocabulary's lm_head rows per card (empty: the target's lm_head)
+   int head_n_ = 0, sub_k_ = 0, sub_s0_ = 0;
+   std::vector<int32_t> vocab_map_h_;  // optional frequency-ranked draft vocab table (XEN_DRAFT_VOCAB_MAP)
++  std::unique_ptr<HostDraftTree> htree_;  // one sequence: the tree grown on the host (XEN_DFLASH_HOST_TREE, default on)
+   int32_t *vocab_map_d_ = nullptr;    // card 0 device copy of vocab_map_h_
+   std::vector<kernels::DraftNoiseRec> noise_;  // per slot (set_noise)
+   double ms_ = 0;
+diff --git a/include/xenithium/arch/common/draft_tree.hpp b/include/xenithium/arch/common/draft_tree.hpp
+new file mode 100644
+index 0000000..e7199c7
+--- /dev/null
++++ b/include/xenithium/arch/common/draft_tree.hpp
+@@ -0,0 +1,53 @@
++// A DFlash-2 draft tree grown on the host for one sequence (new file for this checkout, not upstream).
++// The GPU pass leaves each block row's 16 best tokens and selector vector; this scores them as kernels::df_tree does and adds
++//  - the shared sampling noise with a weight below 1 (the drafter's logits are only an estimate of the target's),
++//  - n-gram evidence: what followed the longest matching suffix (2..6 tokens) in the prompt and the text so far,
++//  - the target's own choices on the last verify's rejected branches (after a substituted word the text often goes on the same way),
++//  - a tree size per step (8 / 16 / 24 / 32 rows): the one with the best expected tokens - rate x step time.
++// Only proposals change: the target's draw for a position depends on (key, position) alone.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++namespace xenithium::arch {
++
++class HostDraftTree {
++ public:
++  static constexpr int kCand = 32, kMaxNodes = 32, kOrders = 5;  // orders 2..6
++  struct Params {
++    float gain = 0.5f, sharp = 0.75f, temp = 1.4f, ngram = 0.6f, branch = 1.5f, branch_pos = 0.5f, tops = 0.6f, tops_len = 10.0f, tops_out = 0.3f, bias = 1.2f;  // bias: weight of time against tokens
++    float t0[4] = {32.5f, 33.8f, 35.1f, 36.5f}, t1[4] = {2.8f, 3.55f, 4.65f, 7.05f};  // step ms at 8 / 16 / 24 / 32 rows: t0 + t1 x position / 100000
++    bool adapt = true;
++    int copy_depth = 31;  // past the drafter's block a path goes on with the text behind the longest earlier occurrence of its ending, to this depth
++  };
++  HostDraftTree(int rank, std::vector<uint16_t> pred, std::vector<uint16_t> succ);
++  void begin(const int32_t *t, size_t n);   // a request starts: its prompt
++  void tops(int rows, int ntop, const int32_t *ids, const float *lps);  // the target's best tokens and log p after every row; before picks()
++  void picks(int rows, const int32_t *t, const int *par, const int32_t *pick);  // the verified tree and the target's token after every row; before commit()
++  void commit(const int32_t *t, int n);     // tokens the target committed (the last one is the next anchor)
++  // rows x [16] keys (df_topk) and rows x rank selector values; out: drafts in join order and their parents (parent[0] = -1 is the anchor)
++  int build(int32_t anchor, int64_t pos, int rows, const uint64_t *keys, const float *hp, uint64_t key, uint64_t npos, float inv_t, int budget, int32_t *tok, int *par);
++  Params p;
++
++ private:
++  void push(int32_t t);
++  float copy_next(const int32_t *path, int d, int32_t *next) const;  // that text's next token and the chance that it is right; 0: no occurrence
++  void scores(int32_t pred, const uint64_t *keys, const float *hp, int depth, const int32_t *path, uint64_t key, uint64_t npos, float inv_t, int32_t *ct, float *lp) const;
++  int rank_;
++  std::vector<uint16_t> pred_, succ_;
++  std::vector<int32_t> h_, head_[kOrders], prev_[kOrders];
++  struct Old {
++    int rows = 0, depth = 0;  // depth: where the new anchor sits below the old one
++    int32_t t[32], pick[32];
++    int par[32], dep[32];
++    int nt = 0, nt_new = 0;
++    int32_t tid[32 * 8];
++    float tlp[32 * 8];
++  } old_;
++  bool old_ok_ = false;
++  double et_ = 0, em_ = 0, ea_ = 0, ep_ = 0, last_pred_ = -1, last_ms_ = 0;
++};
++
++}  // namespace xenithium:arch
+diff --git a/include/xenithium/arch/common/gpu_sample.hpp b/include/xenithium/arch/common/gpu_sample.hpp
+index 0df960e..b4d7894 100644
+--- a/include/xenithium/arch/common/gpu_sample.hpp
++++ b/include/xenithium/arch/common/gpu_sample.hpp
+@@ -558,6 +558,11 @@ struct TpGpuSampler {
+         ++kept;
+       }
+       if (kept <= 0 || !(z_kept > 0.0f)) return false;
++      if (const auto &rq = reqs[r]; rq.ntop > 0) {
++        const float lz = std::log(z_kept);
++        for (int i = 0; i < rq.ntop; ++i)
++          rq.top_id[i] = i < kept ? cands[static_cast<size_t>(i)].id : -1, rq.top_lp[i] = i < kept ? cands[static_cast<size_t>(i)].val * rp.inv_t - rmax_s - lz : -100.0f;
++      }
+       if (rp.top_p < 1.0f) {
+         const float z_ref = (rp.top_k > 0) ? z_kept : std::max(z_kept, z_row);
+         const float need = rp.top_p * z_ref;
+@@ -586,6 +591,24 @@ struct TpGpuSampler {
+           }
+         }
+         staged_out[static_cast<size_t>(r)] = chosen;
++        const auto &rq = reqs[r];
++        for (int g = 0; g < rq.nslack; ++g) rq.alt[g] = chosen, rq.dlp[g] = 0.0f;
++        if (rq.nslack > 0 && rq.nfavor > 0 && std::find(rq.favor, rq.favor + rq.nfavor, chosen) == rq.favor + rq.nfavor) {
++          // the best drafted token of the kept set: it replaces the exact draw if it is within the slack of it
++          float fs = -std::numeric_limits<float>::infinity(), fw = 0.0f, cw = 0.0f;
++          int32_t fid = -1;
++          for (int i = 0; i < kept; ++i) {
++            if (!(wts[static_cast<size_t>(i)] > 0.0f)) continue;
++            const int32_t id = cands[static_cast<size_t>(i)].id;
++            const float log_w = cands[static_cast<size_t>(i)].val * rp.inv_t - rmax_s;
++            if (id == chosen) cw = log_w;
++            if (std::find(rq.favor, rq.favor + rq.nfavor, id) == rq.favor + rq.nfavor) continue;
++            const float s = log_w + gpu_gumbel(rp.rng_key, rp.rng_pos, id);
++            if (s > fs) fs = s, fid = id, fw = log_w;
++          }
++          for (int g = 0; g < rq.nslack; ++g)
++            if (fid >= 0 && fs + rq.slack[g] > best_s) rq.alt[g] = fid, rq.dlp[g] = fw - cw;
++        }
+       } else {
+         float total = 0.0f, tcomp = 0.0f;
+         for (int i = 0; i < kept; ++i) {
+diff --git a/include/xenithium/arch/muse/engine_model.hpp b/include/xenithium/arch/muse/engine_model.hpp
+index a040283..0a2387a 100644
+--- a/include/xenithium/arch/muse/engine_model.hpp
++++ b/include/xenithium/arch/muse/engine_model.hpp
+@@ -70,6 +70,10 @@ class EngineModel final : public core::StepModel {
+   int lookup_seg_rows_max() const override;
+   int prefill_chunk() const override;
+   void begin(int slot) override;
++  void debug_set_pos(int slot, int64_t pos);  // step-time tests only: pretend the slot holds pos tokens (KV contents undefined)
++  void debug_set_glob(float cut, int units);  // global-attention sweep (drops the recorded step graphs)
++  void prof_print(const char *name);
++  void prof_reset();                          // step-time tests only: clear the phase counters
+   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override;
+   int32_t prefill_pick() override;
+   void prefill_logits(std::vector<float> &row) override;
+@@ -81,6 +85,9 @@ class EngineModel final : public core::StepModel {
+   bool prefill_sample_gpu(const GpuSampleReq &req, int32_t &out) override;
+   int cand_tiles() const override;
+   void fetch_after_verify(int T) override;
++  void draft_text(int slot, const std::vector<int32_t> &prompt) override;
++  void draft_tops(int slot, int rows, int ntop, const int32_t *ids, const float *lps) override;
++  void draft_picks(int slot, int rows, const int32_t *tokens, const int *parents, const int32_t *picks) override;
+   int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) override;
+   // DFlash-2 speculative decoding (single sequence): the engine verifies 1..16 rows through verify(), reads their
+   // picks/logits, then accept() commits the kept rows and drafts the next block.
+diff --git a/include/xenithium/core/batch_engine.hpp b/include/xenithium/core/batch_engine.hpp
+index 3b69a7e..03c6526 100644
+--- a/include/xenithium/core/batch_engine.hpp
++++ b/include/xenithium/core/batch_engine.hpp
+@@ -147,6 +147,12 @@ class StepModel {
+   // The parent rows of the slot's last drafts (first_drafts / accept) when they are a tree: [0] = -1 (the fed
+   // token's row), [r] = draft r's parent row (drafts are rows 1..; any prefix is a tree); empty = a chain.
+   virtual std::vector<int> draft_parents(int slot) const { (void)slot; return {}; }
++  // a request starts on `slot`: its whole prompt (cached part included), for drafts that read the text
++  virtual void draft_text(int slot, const std::vector<int32_t> &prompt) { (void)slot, (void)prompt; }
++  // one sequence's verified tree and the target's token after every row of it (sampled with each row's own noise): the rejected branches' ones too
++  // Before draft_picks: the target's ntop best tokens and log p at every verified row, [rows][ntop].
++  virtual void draft_tops(int slot, int rows, int ntop, const int32_t *ids, const float *lps) { (void)slot, (void)rows, (void)ntop, (void)ids, (void)lps; }
++  virtual void draft_picks(int slot, int rows, const int32_t *tokens, const int *parents, const int32_t *picks) { (void)slot, (void)rows, (void)tokens, (void)parents, (void)picks; }
+   // Whether the next verify, of these sequences with these rows each, may carry draft trees. A
+   // model drafts trees only where it verifies them, but a sequence it did not know of at the draft can join the step
+   // (one that just finished its prefill); when the step then cannot take trees the model answers false and the engine
+@@ -264,6 +270,18 @@ class StepModel {
+     uint64_t rng_key = 0;
+     uint64_t rng_pos = 0;
+     bool coupled = false; // true => Gumbel-max (matches Sampler::walk when coupled()), false => inverse-CDF
++    // Relaxed acceptance (coupled rows): alt[g] = the draw if the drafted tokens `favor` scored slack[g] nats higher,
++    // dlp[g] = log p(alt[g]) - log p(the exact draw). The exact draw itself is not touched by these.
++    const int32_t *favor = nullptr;
++    int nfavor = 0;
++    const float *slack = nullptr;
++    int nslack = 0;
++    int32_t *alt = nullptr;
++    float *dlp = nullptr;
++    // the row's ntop best tokens and their log p (temperature applied, over the top-k set); -1 = none
++    int32_t *top_id = nullptr;
++    float *top_lp = nullptr;
++    int ntop = 0;
+   };
+   virtual bool device_sample() const { return false; }
+   virtual bool sample_gpu(int rows, const GpuSampleReq *reqs, int32_t *out) {
+@@ -995,7 +1013,7 @@ class BatchEngine final : public Engine {
+     double v_prep = 0, v_submit = 0, v_ple = 0, v_wait = 0, pass = 0, pass_wait = 0;
+     double rows = 0;
+   };
+-  static constexpr int kStepTimerSteps = 512;
++  static constexpr int kStepTimerSteps = 128;
+   StepTimerSums st_sum_[2];
+   clock::time_point st_prev_end_{};  // the last speculative step's end (the gap between steps: the loop's own work)
+   void step_timers_add(int cls, const StepTimerSums &one);
+diff --git a/include/xenithium/kernels/attention/gqa.hpp b/include/xenithium/kernels/attention/gqa.hpp
+index 9678193..ec6778d 100644
+--- a/include/xenithium/kernels/attention/gqa.hpp
++++ b/include/xenithium/kernels/attention/gqa.hpp
+@@ -455,6 +455,8 @@ sycl::event gqa_attn_fa_trained(sycl::queue &q, const GqaShape &s, int m, const
+ // (single-segment) or m / seg_m segments of seg_m rows each described by seg_rec[seg][kSegRec] (kSegPos, kSegSlot,
+ // optional kSegTree) over c.pages[slot * c.slot_pages]; windowed layers (window > 0 with the ring's pages) or full NoPE.
+ // The XMX fa body (attn_fa, G 16, QB 16), tail split.
++// The strip matrix (gemm/qat_rows.hpp) multiplied right after the next windowed call: that call prefetches its first kb KB into L2. Same thread, used once.
++void gqa_attn_fa_next(const uint8_t *w, int n, int k, int kb);
+ sycl::event gqa_attn_fa_muse(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const gqa_bf16 *qb,
+                              gqa_bf16 *attn, bool windowed, const int32_t *tree_rec = nullptr,
+                              const int32_t *seg_rec = nullptr, int seg_m = 0,
+diff --git a/include/xenithium/kernels/attention/muse_glob.hpp b/include/xenithium/kernels/attention/muse_glob.hpp
+new file mode 100644
+index 0000000..dd99e10
+--- /dev/null
++++ b/include/xenithium/kernels/attention/muse_glob.hpp
+@@ -0,0 +1,23 @@
++// Muse global-layer attention for decode / verify rows on the int8 KV (src/kernels/attention/muse_glob.cpp).
++#pragma once
++#include <cstdint>
++#include <sycl/sycl.hpp>
++
++namespace xenithium::kernels {
++inline constexpr int kMuseGlobUnitsMax = 16;  // context ranges per kv head
++struct MuseGlobArgs {
++  int rows = 0;                         // 1..32 rows of one sequence, slots pos .. pos + rows - 1
++  int units = 16;                       // work-groups per kv head (16 = the 32 cores of a B70 once)
++  float cut = 16.f;                     // tokens whose weight is below exp(-cut) of the row's largest weight may be skipped (16-token blocks)
++  const int8_t *k = nullptr, *v = nullptr;  // [page][2][64][128]
++  const float *ks = nullptr, *vs = nullptr; // [page][2][64]
++  const int32_t *pages = nullptr;       // the slot's page table
++  const int32_t *pos_word = nullptr;    // [0] = the first row's position
++  int window = 0, ring = 0;             // window > 0: a row reads its last `window` tokens only; page of tile t = pages[t % ring]
++  const int32_t *depths = nullptr;      // window: [rows] a row's depth in the tree (its position - pos); null = its index
++  const uint32_t *ancm = nullptr;       // [rows]: the block slots a row reads (draft tree); null = causal
++  const sycl::ext::oneapi::bfloat16 *q = nullptr;  // [rows][32][128]
++  sycl::ext::oneapi::bfloat16 *out = nullptr;      // [rows][32][128]
++};
++sycl::event muse_glob_attn(sycl::queue &q, const MuseGlobArgs &a);
++}  // namespace xenithium::kernels
+diff --git a/include/xenithium/kernels/drafter/dflash.hpp b/include/xenithium/kernels/drafter/dflash.hpp
+index 569ce51..d502527 100644
+--- a/include/xenithium/kernels/drafter/dflash.hpp
++++ b/include/xenithium/kernels/drafter/dflash.hpp
+@@ -44,6 +44,7 @@ namespace xenithium::kernels {
+ using df_bf16 = sycl::ext::oneapi::bfloat16;
+ 
+ inline constexpr int kDfDim = 128;      // head dim (kernel constant)
++inline constexpr int kDfTopKHost = 32;  // candidates per row for the host-grown tree (df_topk_host)
+ inline constexpr int kDfTopK = 16;      // candidates per row (kernel constant: the checkpoint's selector_top_k)
+ inline constexpr int kDfChunk = 32;  // ring keys per attention work-group
+ inline constexpr int kDfMaxQ = 32;      // block rows x q heads per kv head, per attention work-group
+@@ -113,6 +114,8 @@ inline constexpr size_t kDfTopkWireWords4 = 2 * kDfTopkWireWords;  // hop 2's sl
+ sycl::event df_topk_wire_init(sycl::queue &q, uint32_t *inbox, size_t words = kDfTopkWireWords);
+ size_t df_topk_scratch_bytes(int n);
+ // keys out uint64 [rows][16], best first (greedy_pick's key: ordered bf16 << 32 | 0xFFFFFFFE - index); wire null = one card.
++// One card, for the host-grown tree: keys[rows][kDfTopKHost], best first. A 1/chunk of the columns gives at most 16 of them (a missed one costs a draft at worst).
++sycl::event df_topk_host(sycl::queue &q, const float *logits, int ld, int rows, int n, void *scratch, uint64_t *keys);
+ sycl::event df_topk(sycl::queue &q, const float *logits, int ld, int rows, int n, int col_base, void *scratch, const DfTopkWire *wire, uint64_t *keys);
+ // key -> (bf16 logit value, global index)
+ float df_key_value(uint64_t key);
+@@ -151,6 +154,11 @@ inline constexpr int kDfWideTreeInts = 1 + 2 * kWideTreeRows;  // wide tree (bud
+ struct DfTreeNoise {
+   const DraftNoiseRec *rec = nullptr;
+   float inv_t_max = std::numeric_limits<float>::infinity();
++  // Weights only (which nodes are proposed; the emitted tokens stay the target's draws). sharp scales the noised scores before the
++  // log-softmax: the target's draw is nearly known given the noise, up to the drafter's error. A candidate whose better-ranked
++  // candidates already hold more than top_p of the drafter's probability is probably outside the target's nucleus: its score loses `outside`.
++  // gain weighs the noise against the drafter's logits (below 1: the drafter's logits are only an estimate of the target's).
++  float gain = 1.0f, sharp = 1.0f, top_p = 0.95f, outside = 0.0f;
+ };
+ sycl::event df_tree(sycl::queue &q, int segs, int seg_rows, const uint64_t *keys, const float *hp, int rank, const df_bf16 *pred_cb, const df_bf16 *succ_cb,
+                     const int32_t *anchors, int sub_k, int sub_s0, int budget, float cut, int32_t *tree, float inv_temp = 1.0f,
+diff --git a/include/xenithium/kernels/gemm/qat_rows.hpp b/include/xenithium/kernels/gemm/qat_rows.hpp
+new file mode 100644
+index 0000000..c2d7351
+--- /dev/null
++++ b/include/xenithium/kernels/gemm/qat_rows.hpp
+@@ -0,0 +1,41 @@
++// Single-pass QAT g256 GEMM for decode / verify rows (src/kernels/gemm/qat_rows.cpp); not upstream.
++#pragma once
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <sycl/sycl.hpp>
++namespace xenithium::kernels {
++inline constexpr int kQatRowsMax = 32;
++// out[m][ldc] (n columns) = sum over 256-k groups g of s[g][n] * (sa[r][g] * sum_k aq[r][k] c[n][k] + o[g][n] * rsq[r][g]), c = the code 0..15.
++// w: "strip" layout [n / 16][k / 64][8 dwords][16 columns], a dword = the 8 codes of k 8c .. 8c + 7 (low nibble first).
++// so: fp16 [n / 16][k / 256][16 scales, 16 offsets]. aq int8 [m][k], each 64-k run stored even k first, then odd k (qat_rows_perm);
++// sa, rsq fp32 [m][g]; rsq = sa * (sum of aq over the group).
++sycl::event qat_rows_gemm(sycl::queue &q, int m, int n, int k, const int8_t *aq, const float *sa, const float *rsq, const uint8_t *w, const sycl::half *so, float *out, int ldc);
++// The matrix the step multiplies after the next qat_rows_gemm call (n = 0: none). That call's items end with L2 prefetches of its first blocks:
++// memory is idle while the small kernels between two GEMMs run. Same thread as the submissions; used once.
++void qat_rows_next(const uint8_t *w, int n, int k);
++// Allows the next qat_rows_gemm call of this thread to leave its result as two partial sums, out and out2 (same shape): only when the kernel after
++// it adds them. That kernel asks qat_rows_second() for out2 (null: the result is whole). XEN_QAT_ROWS_SPLIT=0 turns it off.
++void qat_rows_split_to(float *out2);
++const float *qat_rows_second();
++// Allows the next qat_rows_gemm call of this thread to write bf16 (out is then read as bf16 [m][ldc]) because its reader rounds to bf16 anyway; the
++// reader asks qat_rows_bf16() whether it did. XEN_QAT_ROWS_BF16=0 turns it off.
++void qat_rows_allow_bf16();
++bool qat_rows_bf16();
++// Turns a matrix in oneDNN's {k, n} s4 tag::ba (onednn_qat_g256_repack's output) into the strip layout in place, builds its `so` from
++// s and o ([g][n]) and remembers it by address. Load time only.
++void qat_rows_adopt(sycl::queue &q, int n, int k, uint8_t *w, const sycl::half *s, const sycl::half *o);
++// Copies output columns between strip matrices of the same k: column dst[i] of (dw, dso) = column src[i] of (sw, sso), i < count (lists in USM).
++sycl::event qat_rows_copy_cols(sycl::queue &q, int k, const uint8_t *sw, const sycl::half *sso, uint8_t *dw, sycl::half *dso, int count, const int32_t *src, const int32_t *dst);
++const sycl::half *qat_rows_so(const uint8_t *w);  // an adopted matrix's scales and offsets; null: not adopted
++// strip layout -> oneDNN's layout (prefill batches above 32 rows run on oneDNN)
++sycl::event qat_rows_unpack(sycl::queue &q, int n, int k, const uint8_t *w, uint8_t *dst);
++// Steps of up to 32 rows use it (XEN_QAT_ROWS=0: oneDNN at every size; needed with more than one card). The quantisers then write aq in the
++// order of qat_rows_perm and, over the rowsum buffer, rsq as fp32 [m][g] (no padding); onednn_qat_g256_gemm hands the call on.
++inline bool qat_rows_use(int m) {
++  static const bool on = [] { const char *e = std::getenv("XEN_QAT_ROWS"); return !e || std::atoi(e) != 0; }();
++  return on && m <= kQatRowsMax;
++}
++// where element k of a row is stored
++inline int qat_rows_perm(int k) { return (k & ~63) + ((k & 63) >> 1) + ((k & 1) << 5); }
++}  // namespace xenithium:kernels
+diff --git a/include/xenithium/kernels/gemm/strip4.hpp b/include/xenithium/kernels/gemm/strip4.hpp
+new file mode 100644
+index 0000000..e8853a2
+--- /dev/null
++++ b/include/xenithium/kernels/gemm/strip4.hpp
+@@ -0,0 +1,20 @@
++// 4-bit drafter matrices in the strip layout of qat_rows.hpp, groups of 128 weights with an fp16 scale and offset each, int8 activations.
++// New file for this checkout (not upstream).
++#pragma once
++#include <cstddef>
++#include <cstdint>
++#include <sycl/sycl.hpp>
++namespace xenithium::kernels {
++struct Strip4 {
++  uint8_t *w = nullptr;       // [n / 16][k / 64][8 dwords][16 columns], codes 0..15, low nibble first
++  sycl::half *so = nullptr;   // [n / 16][k / 128][16 scales, 16 offsets]: weight = scale x (code + offset)
++  int n = 0, k = 0;
++  bool valid() const { return w != nullptr; }
++};
++// Quantises `cols` output columns starting at col0 (a multiple of 16) from src bf16 [cols][k]: per group the scale and offset with the
++// smallest squared error over a set of clipped ranges, then one least-squares step.
++sycl::event strip4_build(sycl::queue &q, const Strip4 &m, int col0, int cols, const sycl::ext::oneapi::bfloat16 *src);
++// x bf16 [m][k] -> aq int8 [m][k] (even k first per 64), sa and rsq fp32 [m][k / 128]
++sycl::event strip4_quant(sycl::queue &q, int m, int k, const sycl::ext::oneapi::bfloat16 *x, int8_t *aq, float *sa, float *rsq);
++sycl::event strip4_gemm(sycl::queue &q, int m, const Strip4 &w, const int8_t *aq, const float *sa, const float *rsq, float *out);
++}  // namespace xenithium:kernels
+diff --git a/src/arch/common/dflash.cpp b/src/arch/common/dflash.cpp
+index a935b49..76375de 100644
+--- a/src/arch/common/dflash.cpp
++++ b/src/arch/common/dflash.cpp
+@@ -1,5 +1,7 @@
+ // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
+ #include "xenithium/arch/common/dflash.hpp"
++#include "xenithium/kernels/gemm/onednn_pf.hpp"
++#include "xenithium/kernels/gemm/qat_rows.hpp"
+ #include "xenithium/arch/common/dense_hint.hpp"
+ #include "xenithium/util/wsl.hpp"
+ #include <cstdlib>
+@@ -58,7 +60,9 @@ constexpr int kKeysOff = (kPfRecOff + k::kSegRec + 1) / 2 * 2;  // the block row
+ // the segments' draft-noise records (k::DraftNoiseRec, 8 words each, 8-byte aligned)
+ constexpr int kNoiseOff = kKeysOff + 2 * k::kMaxRows * k::kDfTopK;
+ constexpr int kNoiseWords = static_cast<int>(sizeof(k::DraftNoiseRec) / 4);
+-constexpr int kHostWords = kNoiseOff + k::kMaxSegs * kNoiseWords;
++constexpr int kHpOff = kNoiseOff + k::kMaxSegs * kNoiseWords;  // the block rows' selector vectors (the host tree)
++constexpr int kHpRank = 256;
++constexpr int kHostWords = kHpOff + k::kStepRows16 * kHpRank;
+ 
+ }  // namespace
+ 
+@@ -349,6 +353,39 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
+     cd.hnorm = vec("hidden_norm.weight");
+     cd.fnorm = vec("norm.weight");
+     if (cd.fc.n != H || cd.fc.k != fcols_ || (!ds && (cd.sel.n != cfg_.sel_rank || cd.sel.k != H))) throw std::runtime_error("dflash: fc / selector slice shapes");
++    // One card, int4 matrices: q, o, gate | up and down again from the checkpoint's bf16 rows, 4-bit with a scale and an offset per 128
++    // weights in the strip layout (XEN_DFLASH_STRIP bit 0; not faster: the RTN matrices are the default).
++    static const int strip_env = [] { const char *e = std::getenv("XEN_DFLASH_STRIP"); return e ? std::atoi(e) : 2; }();  // bit 0: q o gate|up down; bit 1: fc, conv projections, k|v (int8 otherwise)
++    const bool strip = strip_env > 0 && C == 1 && !ds && opt.dense_bytes == 4 && ck.find("layers.0.mlp.gate_proj.weight") && rows_ <= 32;
++    if (strip) {
++      const size_t mk = static_cast<size_t>(std::max({ipc_, H, fcols_}));
++      cd.s_aq = static_cast<int8_t *>(dev(R * mk)), cd.s_sa = static_cast<float *>(dev(R * mk / 128 * 4)), cd.s_rsq = static_cast<float *>(dev(R * mk / 128 * 4));
++    }
++    auto strip_mat = [&](const std::vector<std::string> &names, int n, int kk) {
++      k::Strip4 m;
++      m.n = n, m.k = kk;
++      m.w = static_cast<uint8_t *>(dev(static_cast<size_t>(n) * kk / 2));
++      m.so = static_cast<sycl::half *>(dev(static_cast<size_t>(n / 16) * (kk / 128) * 32 * 2));
++      int col = 0;
++      for (const auto &nm : names) {
++        const model::TensorInfo &t = ck.at(nm);
++        const int cols = static_cast<int>(t.dim(0));
++        if (t.dim(1) != kk || t.bytes != static_cast<uint64_t>(cols) * kk * 2 || t.dtype_str != "BF16") throw std::runtime_error("dflash strip: " + nm + " is not bf16 [n][k]");
++        bf16 *host = sycl::malloc_host<bf16>(static_cast<size_t>(cols) * kk, q);
++        bf16 *tmp = sycl::malloc_device<bf16>(static_cast<size_t>(cols) * kk, q);
++        std::FILE *f = std::fopen(ck.shards()[t.shard].path.c_str(), "rb");
++        const bool ok = host && tmp && f && fseeko(f, static_cast<off_t>(t.offset), SEEK_SET) == 0 && std::fread(host, 1, t.bytes, f) == t.bytes;
++        if (f) std::fclose(f);
++        if (!ok) throw std::runtime_error("dflash strip: cannot read " + nm);
++        q.memcpy(tmp, host, t.bytes).wait();
++        k::strip4_build(q, m, col, cols, tmp).wait();
++        sycl::free(tmp, q), sycl::free(host, q);
++        col += cols;
++      }
++      if (col != n) throw std::runtime_error("dflash strip: shape");
++      return m;
++    };
++    if (strip && (strip_env & 2)) cd.sfc = strip_mat({"fc.weight"}, H, fcols_);
+     for (int l = 0; l < L; ++l) {
+       const std::string P = "layers." + std::to_string(l) + ".";
+       Layer ly;
+@@ -377,6 +414,24 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
+       q.memset(ly.ring.v, 0, rb);
+       ly.ring.ring = ring_;
+       ly.ring.hkv = hkv_;
++      if (strip && (strip_env & 2)) {
++        ly.saproj = strip_mat({P + "attention_conv.kernel_projection.weight"}, proj_n, H);
++        ly.smproj = strip_mat({P + "mlp_conv.kernel_projection.weight"}, proj_n, H);
++        ly.skv = strip_mat({P + "self_attn.k_proj.weight", P + "self_attn.v_proj.weight"}, kvn, H);
++      }
++      if (strip && (strip_env & 1)) {
++        ly.sgu = strip_mat({P + "mlp.gate_proj.weight", P + "mlp.up_proj.weight"}, 2 * ipc_, H);
++        const auto use = [&](LmMat &m, const std::string &name, int n, int kk) {
++          const k::Strip4 s4 = strip_mat({name}, n, kk);
++          m.custom = [s4, aq = cd.s_aq, sa = cd.s_sa, rsq = cd.s_rsq](sycl::queue &qq, int rows, const bf16 *x, float *out) {
++            k::strip4_quant(qq, rows, s4.k, x, aq, sa, rsq);
++            return k::strip4_gemm(qq, rows, s4, aq, sa, rsq, out);
++          };
++        };
++        use(ly.q, P + "self_attn.q_proj.weight", hq_ * D, H);
++        use(ly.o, P + "self_attn.o_proj.weight", H, hq_ * D);
++        use(ly.down, P + "mlp.down_proj.weight", H, ipc_);
++      }
+       cd.layers.push_back(ly);
+     }
+     if (head_n_ > 0) {
+@@ -635,6 +690,13 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
+     }
+   }
+   host_ = static_cast<int32_t *>(fab.alloc_host(kHostWords * 4));
++  if (const char *ht = std::getenv("XEN_DFLASH_HOST_TREE"); cfg_.kind != DFlashConfig::Kind::dspine && fab.size() == 1 && cfg_.sel_rank == kHpRank && head_n_ == 0 &&
++                                                            opt_.tree_wide > 0 && opt_.tree_noise == DFlashOptions::TreeNoise::always && !(ht && std::string_view(ht) == "0")) {
++    std::vector<uint16_t> pc(static_cast<size_t>(tgt_.vocab) * kHpRank), sc(pc.size());
++    fab.compute(0).memcpy(pc.data(), cards_[0].pred_cb, pc.size() * 2), fab.compute(0).memcpy(sc.data(), cards_[0].succ_cb, sc.size() * 2).wait();
++    htree_ = std::make_unique<HostDraftTree>(kHpRank, std::move(pc), std::move(sc));
++    sub_init();
++  }
+   std::memset(host_, 0, kHostWords * 4);
+   if (ds) load_dspine(dir, target_dir);
+ }
+@@ -891,13 +953,13 @@ k::DsTreeNoise ds_tree_noise(DFlashOptions::TreeNoise mode, const k::DraftNoiseR
+ }
+ 
+ k::DfTreeNoise df_tree_noise(DFlashOptions::TreeNoise mode, const k::DraftNoiseRec *rec) {
+-  switch (mode) {
+-    case DFlashOptions::TreeNoise::off: return {};
+-    case DFlashOptions::TreeNoise::always: return {rec};
+-    case DFlashOptions::TreeNoise::by_temperature:
+-      return {rec, 1.0f / static_cast<float>(kTreeNoiseFromTemperature)};
+-  }
+-  return {};
++  if (mode == DFlashOptions::TreeNoise::off) return {};
++  k::DfTreeNoise n{rec};
++  if (mode == DFlashOptions::TreeNoise::by_temperature) n.inv_t_max = 1.0f / static_cast<float>(kTreeNoiseFromTemperature);
++  static const auto env = [](const char *k, float d) { const char *e = std::getenv(k); return e && *e ? static_cast<float>(std::atof(e)) : d; };
++  static const float gain = env("XEN_DFLASH_NOISE_GAIN", 0.5f), sharp = env("XEN_DFLASH_NOISE_SHARP", 0.8f), top_p = env("XEN_DFLASH_NOISE_TOP_P", 0.95f), outside = env("XEN_DFLASH_NOISE_OUTSIDE", 0.0f);
++  n.gain = gain, n.sharp = sharp, n.top_p = top_p, n.outside = outside;
++  return n;
+ }
+ }  // namespace
+ 
+@@ -950,7 +1012,9 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
+     // the submitting thread until the peer's 1 s wait gives up, eager / profile passes)
+     if (rb > 0 && cfg_.kind == DFlashConfig::Kind::dspine) q.memcpy(cd.anchors, anc, static_cast<size_t>(ns) * 4);
+     if (rc > 0) {
+-      k::dense_gemm(q, rc, cd.feat_step + static_cast<size_t>(ctx_row0) * fcols_, cd.fc, cd.part);
++      const bf16 *ft = cd.feat_step + static_cast<size_t>(ctx_row0) * fcols_;
++      if (cd.sfc.valid()) k::strip4_quant(q, rc, fcols_, ft, cd.s_aq, cd.s_sa, cd.s_rsq), k::strip4_gemm(q, rc, cd.sfc, cd.s_aq, cd.s_sa, cd.s_rsq, cd.part);
++      else k::dense_gemm(q, rc, ft, cd.fc, cd.part);
+       reduce(cd, q, rc, pc, &Card::t);
+       k::rms_norm_plain(q, rc, H, cd.t, nullptr, cd.hnorm, eps, cd.tn);
+     }
+@@ -963,6 +1027,12 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
+   const k::DfRope rope{nullptr, nullptr, static_cast<int>(cap_)};
+   // gate | up + swiglu: the dense GEMM and the swiglu launch, or (int4 matrices) the W4 GEMM with swiglu in its epilogue
+   auto gate_up = [&](sycl::queue &q, int rows, const bf16 *x, const Layer &ly, Card &cd) {
++    if (ly.sgu.valid()) {
++      k::strip4_quant(q, rows, H, x, cd.s_aq, cd.s_sa, cd.s_rsq);
++      k::strip4_gemm(q, rows, ly.sgu, cd.s_aq, cd.s_sa, cd.s_rsq, cd.gu);
++      k::swiglu(q, rows, ipc_, cd.gu, cd.h);
++      return;
++    }
+     if (ly.gate_up.is_w4()) {
+       k::w4a16_gemm_rows_swiglu(q, rows, x, ly.gate_up.w4.w, ly.gate_up.w4.scales, cd.silu, cd.h, ipc_, H);
+       return;
+@@ -970,6 +1040,12 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
+     k::dense_gemm(q, rows, x, ly.gate_up.d, cd.gu);
+     k::swiglu(q, rows, ipc_, cd.gu, cd.h);
+   };
++  // an int8 dense matrix, or its 4-bit strip form
++  auto dense = [&](sycl::queue &q, int rows, const bf16 *x, const k::DenseWeights &w, const k::Strip4 &s4, Card &cd, float *out) {
++    if (!s4.valid()) { k::dense_gemm(q, rows, x, w, out); return; }
++    k::strip4_quant(q, rows, s4.k, x, cd.s_aq, cd.s_sa, cd.s_rsq);
++    k::strip4_gemm(q, rows, s4, cd.s_aq, cd.s_sa, cd.s_rsq, out);
++  };
+   // Stage-major: each stage is submitted for both cards before the next (a card's sum never waits on the peer's host
+   // submission of the whole layer); profile marks sit between the stages.
+   for (int l = 0; l < cfg_.layers; ++l) {
+@@ -981,7 +1057,7 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
+     const int pn = cards_[0].layers[static_cast<size_t>(l)].aproj.n;
+     if (rc > 0)  // the verified rows' context K / V
+       each(1, [&](Card &cd, const Layer &ly, sycl::queue &q) {
+-        k::dense_gemm(q, rc, cd.tn, ly.kv, cd.ykv_c);
++        dense(q, rc, cd.tn, ly.kv, ly.skv, cd, cd.ykv_c);
+         k::df_prep(q, rc, ctx_rows, cd.rec, hq_, hkv_, nullptr, cd.ykv_c, ly.qn, ly.kn, eps, k::DfRope{cd.cos, cd.sin, rope.positions}, nullptr, nullptr, nullptr, ly.ring);
+       });
+     if (rb == 0) continue;
+@@ -1021,12 +1097,12 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
+     // attention sublayer: norm, prepare conv, q | k | v, prep, attention, o + sum, finish conv
+     each(2, [&](Card &cd, const Layer &ly, sycl::queue &q) {
+       k::rms_norm_plain(q, rb, H, cd.res, l > 0 ? cd.mlp : nullptr, ly.in_ln, eps, cd.xn);
+-      k::dense_gemm(q, rb, cd.xn, ly.aproj, cd.dyn);
++      dense(q, rb, cd.xn, ly.aproj, ly.saproj, cd, cd.dyn);
+       k::df_conv(q, rb, block_rows, H, cfg_.conv_group, cd.xn, cd.dyn, pn, 0, ly.abase, cd.xc);
+     });
+     each(3, [&](Card &cd, const Layer &ly, sycl::queue &q) {
+       lm_gemm(q, rb, cd.xc, ly.q, cd.yq);
+-      k::dense_gemm(q, rb, cd.xc, ly.kv, cd.ykv_b);
++      dense(q, rb, cd.xc, ly.kv, ly.skv, cd, cd.ykv_b);
+     });
+     each(4, [&](Card &cd, const Layer &ly, sycl::queue &q) {
+       k::df_prep(q, rb, block_rows, cd.rec, hq_, hkv_, cd.yq, cd.ykv_b, ly.qn, ly.kn, eps, k::DfRope{cd.cos, cd.sin, rope.positions}, cd.qb, cd.kb, cd.vb, ly.ring);
+@@ -1041,7 +1117,7 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
+     // MLP sublayer
+     each(6, [&](Card &cd, const Layer &ly, sycl::queue &q) {
+       k::rms_norm_plain(q, rb, H, cd.res, cd.xc, ly.post_ln, eps, cd.xn);
+-      k::dense_gemm(q, rb, cd.xn, ly.mproj, cd.dyn);
++      dense(q, rb, cd.xn, ly.mproj, ly.smproj, cd, cd.dyn);
+       k::df_conv(q, rb, block_rows, H, cfg_.conv_group, cd.xn, cd.dyn, pn, 0, ly.mbase, cd.xc);
+     });
+     each(7, [&](Card &cd, const Layer &ly, sycl::queue &q) {
+@@ -1059,8 +1135,15 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
+       auto &q = fab_.compute(c);
+       k::rms_norm_plain(q, rb, H, cd.res, cfg_.kind == DFlashConfig::Kind::dspine ? nullptr : cd.mlp, cd.fnorm, eps, cd.hout);
+       const LmMat &hw = head_w_.empty() ? tgt_.lm[c] : head_w_[c];
++      if (sub_.n > 0 && tree > 0 && htree_ && ns == 1) {  // the smaller vocabulary: the keys hold its columns (pass() maps them to tokens)
++        k::onednn_qat_g256_quant_rowsum(q, cd.hout, rb, H, sub_.aq, sub_.sa, sub_.rs);
++        k::qat_rows_gemm(q, rb, sub_.n, H, sub_.aq, sub_.sa, reinterpret_cast<const float *>(sub_.rs), sub_.w, sub_.so, cd.logits, sub_.n);
++        k::df_topk_host(q, cd.logits, sub_.n, rb, sub_.n, cd.topk_scratch, cd.keys);
++        continue;
++      }
+       lm_gemm(q, rb, cd.hout, hw, cd.logits);
+-      k::df_topk(q, cd.logits, hw.n, rb, hw.n, static_cast<int>(c) * hw.n, cd.topk_scratch, C > 1 ? &cd.tw : nullptr, cd.keys);
++      if (tree > 0 && htree_ && ns == 1 && C == 1) k::df_topk_host(q, cd.logits, hw.n, rb, hw.n, cd.topk_scratch, cd.keys);
++      else k::df_topk(q, cd.logits, hw.n, rb, hw.n, static_cast<int>(c) * hw.n, cd.topk_scratch, C > 1 ? &cd.tw : nullptr, cd.keys);
+     }
+     // card 0 selects only after both cards' merges are queued: a device-to-host copy can block the submitting thread
+     // until its queue drains, and card 0's merge waits on card 1's list (a 1 s mailbox timeout per pass)
+@@ -1079,7 +1162,9 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
+       k::dense_gemm(q, rb, cd.hout, cd.sel, cd.hp);
+       q.memcpy(cd.anchors, anc, static_cast<size_t>(ns) * 4);
+       const int vmap_n = static_cast<int>(vocab_map_h_.size());
+-      if (tree > 0)  // the best-first tree (its words in the drafts' buffers)
++      if (tree > 0 && htree_ && ns == 1)  // the host grows the tree from the keys and these
++        q.memcpy(host_ + kHpOff, cd.hp, static_cast<size_t>(rb) * static_cast<size_t>(cfg_.sel_rank) * 4);
++      else if (tree > 0)  // the best-first tree (its words in the drafts' buffers)
+         k::df_tree(q, ns, block_rows, cd.keys, cd.hp, cfg_.sel_rank, cd.pred_cb, cd.succ_cb, cd.anchors, sub_k_, sub_s0_, tree, static_cast<float>(opt_.tree_cut), cd.drafts,
+                    static_cast<float>(1.0 / (opt_.tree_temp > 0 ? opt_.tree_temp : 1.0)), vocab_map_d_, vmap_n,
+                    df_tree_noise(opt_.tree_noise, cd.noise));  // DFlash 2's auto 1 + DICE coupled tree noise
+@@ -1087,8 +1172,8 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
+         k::df_select(q, ns, block_rows, cd.keys, cd.hp, cfg_.sel_rank, cd.pred_cb, cd.succ_cb, cd.anchors, sub_k_, sub_s0_, cd.drafts, cd.noise, vocab_map_d_, vmap_n);
+     }
+     const int tree_ints = tree >= k::kTreeRows ? k::kDfWideTreeInts : k::kDfTreeInts;
+-    q.memcpy(host_ + kDraftOff, cd.drafts, static_cast<size_t>(tree > 0 ? ns * tree_ints : ns * (block_rows - 1)) * 4);
+-    q.memcpy(host_ + kKeysOff, cd.keys, static_cast<size_t>(rb) * k::kDfTopK * 8);  // the drafts' confidences
++    if (!(tree > 0 && htree_ && ns == 1)) q.memcpy(host_ + kDraftOff, cd.drafts, static_cast<size_t>(tree > 0 ? ns * tree_ints : ns * (block_rows - 1)) * 4);
++    q.memcpy(host_ + kKeysOff, cd.keys, static_cast<size_t>(rb) * (tree > 0 && htree_ && ns == 1 ? k::kDfTopKHost : k::kDfTopK) * 8);  // the drafts' confidences
+   }
+   mark(9);
+ }
+@@ -1265,7 +1350,22 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
+   wait_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw).count();
+   std::vector<std::vector<int32_t>> out(static_cast<size_t>(ns));
+   if (keep_probs_ && rb > 0 && probs_.empty()) probs_.resize(static_cast<size_t>(opt_.slots));
+-  if (rb > 0 && tree > 0) {  // the tree's nodes (join order) as verify rows (preorder), per segment
++  if (rb > 0 && tree > 0 && htree_ && ns == 1) {
++    int32_t tok[k::kWideTreeRows];
++    int jpar[k::kWideTreeRows] = {-1}, node[k::kWideTreeRows] = {}, par[k::kWideTreeRows] = {};
++    const k::DraftNoiseRec &nr = reinterpret_cast<const k::DraftNoiseRec *>(host_ + kNoiseOff)[0];
++    if (sub_.n > 0) {
++      auto *ky = reinterpret_cast<uint64_t *>(host_ + kKeysOff);
++      for (int i = 0; i < rb * k::kDfTopKHost; ++i)
++        ky[i] = (ky[i] & 0xFFFFFFFF00000000ull) | (0xFFFFFFFEu - static_cast<uint32_t>(sub_.tok[static_cast<size_t>(k::df_key_index(ky[i]))]));
++    }
++    const int n = htree_->build(segs[0].anchor, segs[0].start, block_rows, reinterpret_cast<const uint64_t *>(host_ + kKeysOff), reinterpret_cast<const float *>(host_ + kHpOff),
++                                nr.key, nr.pos, nr.inv_t, tree, tok, jpar);
++    k::tree_preorder_n<k::kWideTreeRows>(jpar, n + 1, node, par);
++    tree_par_[0].assign(par, par + n + 1);
++    for (int r = 1; r <= n; ++r) out[0].push_back(tok[node[r]]);
++    if (keep_probs_) probs_[static_cast<size_t>(segs[0].slot)].clear();
++  } else if (rb > 0 && tree > 0) {  // the tree's nodes (join order) as verify rows (preorder), per segment
+     for (int s = 0; s < ns; ++s) {
+       if (keep_probs_) probs_[static_cast<size_t>(segs[static_cast<size_t>(s)].slot)].clear();
+       const bool wide = tree >= k::kTreeRows;
+@@ -1293,9 +1393,151 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
+       if (opt_.conf_cut > 0 && ns == 1) o.resize(static_cast<size_t>(confident(o, i * block_rows)));
+     }
+   ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++  static const bool dump = std::getenv("XEN_DFLASH_DUMP") != nullptr;
++  if (dump && ns == 1 && rb > 0 && tree > 0) dump_pass(segs[0], block_rows, out[0], std::vector<int>(tree_par_[0].begin(), tree_par_[0].end()));
+   return out;
+ }
+ 
++namespace {
++std::FILE *dump_file() {
++  static std::FILE *f = std::fopen(std::getenv("XEN_DFLASH_DUMP") ? std::getenv("XEN_DFLASH_DUMP") : "/dev/null", "wb");
++  return f;
++}
++}  // namespace
++
++void DFlash::sub_init() {
++  const char *f = std::getenv("XEN_DFLASH_VOCAB");
++  if (!f || !*f) return;
++  if (opt_.slots != 1) {  // its context columns follow one text
++    std::fprintf(stderr, "dflash: XEN_DFLASH_VOCAB is for one slot: full draft vocabulary\n");
++    return;
++  }
++  if (!tgt_.strip_head || cards_.size() != 1 || rows_ > k::kQatRowsMax) throw std::runtime_error("XEN_DFLASH_VOCAB: needs one card and the strip int4 head");
++  const auto num = [](const char *e, int d) { const char *v = std::getenv(e); return v && *v ? std::atoi(v) : d; };
++  SubHead s;
++  s.n = num("XEN_DFLASH_VOCAB_N", 65536) / 16 * 16, s.ctx = num("XEN_DFLASH_VOCAB_CTX", 8192);
++  if (s.n < 1024 || s.n > tgt_.vocab || s.ctx < 0 || s.ctx > s.n) throw std::runtime_error("XEN_DFLASH_VOCAB_N / _CTX out of range");
++  s.tok.resize(static_cast<size_t>(s.n)), s.col.assign(static_cast<size_t>(tgt_.vocab), -1);
++  std::FILE *fp = std::fopen(f, "rb");
++  const bool ok = fp && std::fread(s.tok.data(), 4, s.tok.size(), fp) == s.tok.size();
++  if (fp) std::fclose(fp);
++  if (!ok) throw std::runtime_error(std::string("XEN_DFLASH_VOCAB: cannot read ") + f);
++  auto &q = fab_.compute(0);
++  const int H = cfg_.hidden;
++  const size_t R = k::kQatRowsMax;
++  auto dev = [&](size_t b) { void *p = fab_.alloc(0, b); cards_[0].mem.push_back(p); bytes_[0] += b; return p; };
++  s.w = static_cast<uint8_t *>(dev(static_cast<size_t>(s.n) * H / 2)), s.so = static_cast<sycl::half *>(dev(static_cast<size_t>(s.n) / 16 * (H / 256) * 64));
++  s.aq = static_cast<int8_t *>(dev(R * H)), s.sa = static_cast<float *>(dev(R * H / 256 * 4)), s.rs = static_cast<bf16 *>(dev(R * 64 * 4));
++  s.up_src = sycl::malloc_host<int32_t>(static_cast<size_t>(s.n), q), s.up_dst = sycl::malloc_host<int32_t>(static_cast<size_t>(s.n), q);
++  if (!s.up_src || !s.up_dst) throw std::runtime_error("XEN_DFLASH_VOCAB: host memory");
++  for (int c = 0; c < s.n; ++c) {
++    const int32_t t = s.tok[static_cast<size_t>(c)];
++    if (t < 0 || t >= tgt_.vocab || s.col[static_cast<size_t>(t)] >= 0) throw std::runtime_error("XEN_DFLASH_VOCAB: a token id repeats or is out of range");
++    s.col[static_cast<size_t>(t)] = c, s.up_src[c] = t, s.up_dst[c] = c;
++  }
++  sub_ = std::move(s);
++  sub_put(sub_.n);
++  q.wait();
++  std::fprintf(stderr, "dflash: draft vocabulary of %d tokens, %d of them refilled from the context\n", sub_.n, sub_.ctx);
++}
++
++void DFlash::sub_put(int count) {
++  if (count > 0) k::qat_rows_copy_cols(fab_.compute(0), cfg_.hidden, tgt_.strip_head, k::qat_rows_so(tgt_.strip_head), sub_.w, sub_.so, count, sub_.up_src, sub_.up_dst);
++}
++
++void DFlash::sub_begin(const int32_t *t, size_t n) {
++  if (sub_.n == 0 || sub_.ctx == 0) return;
++  fab_.compute(0).wait();  // the pinned lists are free
++  const int base = sub_.n - sub_.ctx;
++  std::vector<char> seen(static_cast<size_t>(tgt_.vocab), 0);
++  std::vector<int32_t> want;  // tokens of the text outside the fixed part, the latest first
++  for (size_t i = n; i-- > 0 && static_cast<int>(want.size()) < sub_.ctx;) {
++    const auto u = static_cast<size_t>(t[i]);
++    if (t[i] < 0 || t[i] >= tgt_.vocab || seen[u]) continue;
++    seen[u] = 1;
++    if (sub_.col[u] < 0 || sub_.col[u] >= base) want.push_back(t[i]);
++  }
++  std::vector<int32_t> fresh;
++  for (int32_t v : want)
++    if (sub_.col[static_cast<size_t>(v)] < 0) fresh.push_back(v);
++  int c = base, m = 0;  // over columns whose token this text does not hold
++  for (int32_t v : fresh) {
++    while (c < sub_.n && seen[static_cast<size_t>(sub_.tok[static_cast<size_t>(c)])]) ++c;
++    if (c >= sub_.n) break;
++    sub_.col[static_cast<size_t>(sub_.tok[static_cast<size_t>(c)])] = -1;
++    sub_.tok[static_cast<size_t>(c)] = v, sub_.col[static_cast<size_t>(v)] = c, sub_.up_src[m] = v, sub_.up_dst[m++] = c, ++c;
++  }
++  sub_.next = c < sub_.n ? c : base;
++  sub_put(m);
++}
++
++void DFlash::sub_add(const int32_t *t, int n) {
++  if (sub_.n == 0 || sub_.ctx == 0) return;
++  int m = 0;
++  for (int i = 0; i < n; ++i) {
++    if (t[i] < 0 || t[i] >= tgt_.vocab || sub_.col[static_cast<size_t>(t[i])] >= 0) continue;
++    if (m == 0) fab_.compute(0).wait();  // the pinned lists are free
++    const int c = sub_.next;
++    sub_.next = c + 1 < sub_.n ? c + 1 : sub_.n - sub_.ctx;
++    sub_.col[static_cast<size_t>(sub_.tok[static_cast<size_t>(c)])] = -1;
++    sub_.tok[static_cast<size_t>(c)] = t[i], sub_.col[static_cast<size_t>(t[i])] = c, sub_.up_src[m] = t[i], sub_.up_dst[m++] = c;
++  }
++  sub_put(m);
++}
++
++void DFlash::text_tops(int rows, int ntop, const int32_t *ids, const float *lps) {
++  if (htree_) htree_->tops(rows, ntop, ids, lps);
++  static const bool on = std::getenv("XEN_DFLASH_DUMP") != nullptr;
++  if (!on) return;
++  const int32_t h[3] = {4, rows, ntop};  // int32 {4, rows, ntop}, ids[rows][ntop], fp32 log p[rows][ntop]; belongs to the {3, ...} record behind it
++  std::fwrite(h, 4, 3, dump_file()), std::fwrite(ids, 4, static_cast<size_t>(rows * ntop), dump_file()), std::fwrite(lps, 4, static_cast<size_t>(rows * ntop), dump_file());
++}
++
++void DFlash::text_picks(int rows, const int32_t *tokens, const int *parents, const int32_t *picks) {
++  if (htree_) htree_->picks(rows, tokens, parents, picks);
++  static const bool on = std::getenv("XEN_DFLASH_DUMP") != nullptr;
++  if (!on) return;
++  const int32_t h[2] = {3, rows};  // int32 {3, rows}, tokens[rows], parents[rows], picks[rows]
++  std::fwrite(h, 4, 2, dump_file()), std::fwrite(tokens, 4, static_cast<size_t>(rows), dump_file()), std::fwrite(parents, 4, static_cast<size_t>(rows), dump_file());
++  std::fwrite(picks, 4, static_cast<size_t>(rows), dump_file());
++}
++
++void DFlash::dump_tokens(const int32_t *t, int n) {
++  static const bool on = std::getenv("XEN_DFLASH_DUMP") != nullptr;
++  if (!on) return;
++  const int32_t h[2] = {2, n};
++  std::fwrite(h, 4, 2, dump_file()), std::fwrite(t, 4, static_cast<size_t>(n), dump_file()), std::fflush(dump_file());
++}
++
++// int32 {1, rows, rank, drafts}, int64 {start, key, pos}, fp32 inv_t, int32 anchor, int32 drafts[], int32 parents[drafts + 1], then per row: int32
++// ids[128], fp32 logits[128] (best first), fp32 selector[rank]
++void DFlash::dump_pass(const Seg &g, int block_rows, const std::vector<int32_t> &drafts, const std::vector<int> &par) {
++  std::FILE *f = dump_file();
++  auto &q = fab_.compute(0);
++  const LmMat &hw = head_w_.empty() ? tgt_.lm[0] : head_w_[0];
++  const size_t V = static_cast<size_t>(sub_.n > 0 ? sub_.n : hw.n), rank = static_cast<size_t>(cfg_.sel_rank);
++  std::vector<float> L(V * static_cast<size_t>(block_rows)), hp(rank * static_cast<size_t>(block_rows));
++  q.memcpy(L.data(), cards_[0].logits, L.size() * 4), q.memcpy(hp.data(), cards_[0].hp, hp.size() * 4).wait();
++  const k::DraftNoiseRec nz = static_cast<size_t>(g.slot) < noise_.size() ? noise_[static_cast<size_t>(g.slot)] : k::DraftNoiseRec{};
++  const int32_t h[4] = {1, block_rows, static_cast<int32_t>(rank), static_cast<int32_t>(drafts.size())};
++  const int64_t h2[3] = {static_cast<int64_t>(g.start), static_cast<int64_t>(nz.key), static_cast<int64_t>(nz.pos)};
++  const int32_t anchor = g.anchor;
++  std::fwrite(h, 4, 4, f), std::fwrite(h2, 8, 3, f), std::fwrite(&nz.inv_t, 4, 1, f), std::fwrite(&anchor, 4, 1, f);
++  std::fwrite(drafts.data(), 4, drafts.size(), f), std::fwrite(par.data(), 4, drafts.size() + 1, f);
++  std::vector<int32_t> id(V);
++  for (int r = 0; r < block_rows; ++r) {
++    const float *x = L.data() + static_cast<size_t>(r) * V;
++    for (size_t v = 0; v < V; ++v) id[v] = static_cast<int32_t>(v);
++    std::partial_sort(id.begin(), id.begin() + 128, id.end(), [&](int32_t a, int32_t b) { return x[a] > x[b] || (x[a] == x[b] && a < b); });
++    float v128[128];
++    for (int i = 0; i < 128; ++i) v128[i] = x[id[static_cast<size_t>(i)]];
++    if (sub_.n > 0)
++      for (int i = 0; i < 128; ++i) id[static_cast<size_t>(i)] = sub_.tok[static_cast<size_t>(id[static_cast<size_t>(i)])];
++    std::fwrite(id.data(), 4, 128, f), std::fwrite(v128, 4, 128, f), std::fwrite(hp.data() + static_cast<size_t>(r) * rank, 4, rank, f);
++  }
++  std::fflush(f);
++}
++
+ void DFlash::prefill_ctx(int m, int64_t pos0, int slot, const std::vector<Lend> &lend, int parity, int row0) {
+   if (m < 1 || row0 < 0 || row0 + m > opt_.prefill_rows || pos0 < 0 || pos0 + m > cap_ || slot < 0 || slot >= opt_.slots)
+     throw std::invalid_argument("dflash: prefill rows");
+diff --git a/src/arch/common/draft_tree.cpp b/src/arch/common/draft_tree.cpp
+new file mode 100644
+index 0000000..f93321d
+--- /dev/null
++++ b/src/arch/common/draft_tree.cpp
+@@ -0,0 +1,223 @@
++// See draft_tree.hpp. New file for this checkout (not upstream).
++#include "xenithium/arch/common/draft_tree.hpp"
++
++#include <immintrin.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++
++#include "xenithium/util/gumbel.hpp"
++
++namespace xenithium::arch {
++namespace {
++constexpr int kBits = 18, kPad = 8, kSeen = 32;
++uint32_t hash_of(const int32_t *t, int n) {
++  uint64_t x = static_cast<uint64_t>(n);
++  for (int i = 0; i < n; ++i) x = (x ^ static_cast<uint32_t>(t[i])) * 0x9e3779b97f4a7c15ull, x ^= x >> 29;
++  return static_cast<uint32_t>(x >> (64 - kBits));
++}
++float key_value(uint64_t key) {  // the bf16 in a df_topk key
++  const uint32_t o = static_cast<uint32_t>(key >> 32);
++  const uint32_t b = (o & 0x8000) ? (o & 0x7fff) : (~o & 0xffff);
++  const uint32_t u = b << 16;
++  float f;
++  std::memcpy(&f, &u, 4);
++  return f;
++}
++__attribute__((target("avx512f"))) void mul_bf16(const uint16_t *a, const float *b, float *o, int n) {
++  for (int i = 0; i < n; i += 16)
++    _mm512_storeu_ps(o + i, _mm512_mul_ps(_mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(a + i))), 16)), _mm512_loadu_ps(b + i)));
++}
++__attribute__((target("avx512f"))) float dot_bf16(const uint16_t *a, const float *b, int n) {
++  __m512 s = _mm512_setzero_ps();
++  for (int i = 0; i < n; i += 16)
++    s = _mm512_fmadd_ps(_mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(a + i))), 16)), _mm512_loadu_ps(b + i), s);
++  return _mm512_reduce_add_ps(s);
++}
++}  // namespace
++
++HostDraftTree::HostDraftTree(int rank, std::vector<uint16_t> pred, std::vector<uint16_t> succ) : rank_(rank), pred_(std::move(pred)), succ_(std::move(succ)) {
++  auto env = [](const char *k, float &v) { if (const char *e = std::getenv(k); e && *e) v = static_cast<float>(std::atof(e)); };
++  env("XEN_DFLASH_NOISE_GAIN", p.gain), env("XEN_DFLASH_NOISE_SHARP", p.sharp), env("XEN_DFLASH_NGRAM", p.ngram), env("XEN_DFLASH_BRANCH", p.branch), env("XEN_DFLASH_BRANCH_POS", p.branch_pos), env("XEN_DFLASH_TOPS", p.tops), env("XEN_DFLASH_TOPS_LEN", p.tops_len), env("XEN_DFLASH_TOPS_OUT", p.tops_out), env("XEN_DFLASH_SIZE_BIAS", p.bias), env("XEN_DFLASH_TREE_TEMP", p.temp);
++  if (const char *e = std::getenv("XEN_DFLASH_ADAPT"); e && *e) p.adapt = std::atoi(e) != 0;
++  if (const char *e = std::getenv("XEN_DFLASH_STEP_MS"); e && *e) {  // "t0,t0,t0,t0,t1,t1,t1,t1"
++    float *d[8] = {p.t0, p.t0 + 1, p.t0 + 2, p.t0 + 3, p.t1, p.t1 + 1, p.t1 + 2, p.t1 + 3};
++    char *c = const_cast<char *>(e);
++    for (int i = 0; i < 8 && c && *c; ++i) *d[i] = std::strtof(c, &c), c += *c == ',';
++  }
++  if (const char *e = std::getenv("XEN_DFLASH_COPY_DEPTH"); e && *e) p.copy_depth = std::min(std::atoi(e), kMaxNodes - 1);
++  begin(nullptr, 0);
++}
++
++void HostDraftTree::push(int32_t t) {
++  const int e = static_cast<int>(h_.size());
++  h_.push_back(t);
++  for (int o = 0; o < kOrders; ++o) {  // the n-gram ending before t is followed by t
++    prev_[o].push_back(-1);
++    const int n = o + 2;
++    if (e < kPad + n) continue;
++    int32_t &hd = head_[o][hash_of(&h_[static_cast<size_t>(e - n)], n)];
++    prev_[o].back() = hd, hd = e;
++  }
++}
++
++void HostDraftTree::begin(const int32_t *t, size_t n) {
++  h_.assign(kPad, -1);
++  h_.reserve(kPad + n + 4096);
++  for (int o = 0; o < kOrders; ++o) head_[o].assign(size_t{1} << kBits, -1), prev_[o].assign(kPad, -1), prev_[o].reserve(kPad + n + 4096);
++  for (size_t i = 0; i < n; ++i) push(t[i]);
++  et_ = 6, em_ = 42, ea_ = 5, ep_ = 5.5, last_pred_ = -1, old_ok_ = false, old_.rows = 0;
++}
++
++void HostDraftTree::tops(int rows, int ntop, const int32_t *ids, const float *lps) {
++  if (rows > 32 || ntop > 8) return;
++  old_.nt_new = ntop;
++  std::copy_n(ids, rows * ntop, old_.tid), std::copy_n(lps, rows * ntop, old_.tlp);
++}
++
++void HostDraftTree::picks(int rows, const int32_t *t, const int *par, const int32_t *pick) {
++  old_.rows = rows <= 32 ? rows : 0, old_.depth = 0, old_.nt = old_.nt_new, old_.nt_new = 0;
++  for (int j = 0; j < old_.rows; ++j) old_.t[j] = t[j], old_.par[j] = j ? par[j] : -1, old_.pick[j] = pick[j], old_.dep[j] = j ? old_.dep[par[j]] + 1 : 0;
++}
++
++void HostDraftTree::commit(const int32_t *t, int n) {
++  old_ok_ = old_.rows > 0 && old_.depth == 0, old_.depth = n;  // these picks are of the step that just committed n tokens
++  for (int i = 0; i < n; ++i) push(t[i]);
++  if (last_pred_ >= 0 && n > 0) {  // the last tree's step: tokens and predicted tokens, running means of ~30 steps
++    constexpr double f = 0.03;
++    et_ += f * (n - et_), em_ += f * (last_ms_ - em_), ea_ += f * (n - 1 - ea_), ep_ += f * (last_pred_ - ep_);
++  }
++  last_pred_ = -1;
++}
++
++void HostDraftTree::scores(int32_t pr, const uint64_t *keys, const float *hp, int d, const int32_t *path, uint64_t key, uint64_t npos, float inv_t, int32_t *ct,
++                           float *lp) const {
++  alignas(64) float ph[1024];
++  mul_bf16(&pred_[static_cast<size_t>(pr) * static_cast<size_t>(rank_)], hp, ph, rank_);
++  int32_t tok[kCand];
++  float raw[kCand], sc[kCand];
++  for (int c = 0; c < kCand; ++c) {
++    tok[c] = static_cast<int32_t>(0xFFFFFFFEu - static_cast<uint32_t>(keys[c]));
++    if (tok[c] < 0 || static_cast<size_t>(tok[c]) * static_cast<size_t>(rank_) >= succ_.size()) tok[c] = 0;
++    raw[c] = key_value(keys[c]) + dot_bf16(&succ_[static_cast<size_t>(tok[c]) * static_cast<size_t>(rank_)], ph, rank_);
++  }
++  if (p.ngram > 0) {
++    int32_t s[6];
++    for (int m = 0; m < 6; ++m) s[5 - m] = m < d ? path[d - 1 - m] : h_[h_.size() - 1 - static_cast<size_t>(m - d)];
++    for (int n = 6; n >= 2; --n) {
++      float cnt[kCand] = {}, tot = 0;
++      int seen = 0;
++      for (int e = head_[n - 2][hash_of(s + 6 - n, n)], hops = 0; e >= 0 && seen < kSeen && hops < 3 * kSeen; e = prev_[n - 2][static_cast<size_t>(e)], ++hops) {
++        if (std::memcmp(&h_[static_cast<size_t>(e - n)], s + 6 - n, static_cast<size_t>(n) * 4) != 0) continue;
++        ++seen, tot += 1;
++        for (int c = 0; c < kCand; ++c)
++          if (tok[c] == h_[static_cast<size_t>(e)]) cnt[c] += 1;
++      }
++      if (!seen) continue;
++      for (int c = 0; c < kCand; ++c) raw[c] += p.ngram * (static_cast<float>(n) - 0.5f) * cnt[c] / (tot + 0.5f);
++      break;
++    }
++  }
++  if (old_ok_ && (p.branch > 0 || p.branch_pos > 0)) {
++    float add[kCand] = {}, add2[kCand] = {}, sub[kCand] = {};
++    for (int j = 0; j < old_.rows; ++j) {
++      int m = 0;  // matching tokens at the end of both contexts
++      for (int x = j; m < 4 && x >= 0; ++m, x = old_.par[x])
++        if (old_.t[x] != (m < d ? path[d - 1 - m] : h_[h_.size() - 1 - static_cast<size_t>(m - d)])) break;
++      const bool same = old_.dep[j] == old_.depth + d;  // the same position: the same noise too
++      const float w = (m > 0 ? p.branch * (1.f + 0.5f * static_cast<float>(m - 1)) * (same ? 1.f : 0.5f) : 0.f) + (same ? p.branch_pos : 0.f);
++      if (!(w > 0)) continue;
++      for (int c = 0; c < kCand; ++c)
++        if (tok[c] == old_.pick[j]) add[c] = std::max(add[c], w);
++      if (p.tops > 0)  // what the target thought likely there, whatever it drew
++        for (int i = j * old_.nt; i < (j + 1) * old_.nt && old_.tid[i] >= 0; ++i)
++          if (const float y = p.tops * w * (1.f + old_.tlp[i] / p.tops_len); y > 0)
++            for (int c = 0; c < kCand; ++c)
++              if (tok[c] == old_.tid[i]) add2[c] = std::max(add2[c], y);
++      if (p.tops_out > 0 && m > 0 && old_.nt > 0) {  // a token outside the target's list there loses
++        const int32_t *id = old_.tid + j * old_.nt;
++        const float y = p.tops_out * w;
++        for (int c = 0; c < kCand; ++c)
++          if (std::find(id, id + old_.nt, tok[c]) == id + old_.nt) sub[c] = std::max(sub[c], y);
++      }
++    }
++    for (int c = 0; c < kCand; ++c) raw[c] += add[c] + add2[c] - sub[c];
++  }
++  for (int c = 0; c < kCand; ++c)
++    sc[c] = inv_t > 0.f ? (raw[c] * inv_t + p.gain * util::gumbel(key, npos + static_cast<uint64_t>(d), tok[c])) * p.sharp : raw[c] / p.temp;
++  int ix[kCand];
++  for (int c = 0; c < kCand; ++c) ix[c] = c;
++  std::stable_sort(ix, ix + kCand, [&](int a, int b) { return sc[a] > sc[b]; });
++  float se = 0;
++  for (int c = 0; c < kCand; ++c) se += std::exp(sc[c] - sc[ix[0]]);
++  const float lz = sc[ix[0]] + std::log(se);
++  for (int c = 0; c < kCand; ++c) ct[c] = tok[ix[c]], lp[c] = sc[ix[c]] - lz;
++}
++
++float HostDraftTree::copy_next(const int32_t *path, int d, int32_t *next) const {
++  constexpr int kMin = 4, kMax = 64;  // tokens that must match, and that are compared
++  const int hn = static_cast<int>(h_.size());
++  auto at = [&](int m) { return m < d ? path[d - 1 - m] : (hn - 1 - (m - d) >= 0 ? h_[static_cast<size_t>(hn - 1 - (m - d))] : -2); };
++  int32_t s[kMin];
++  for (int m = 0; m < kMin; ++m) s[kMin - 1 - m] = at(m);
++  int best = 0;
++  bool tie = false;
++  for (int e = head_[kMin - 2][hash_of(s, kMin)], hops = 0; e >= 0 && hops < 64; e = prev_[kMin - 2][static_cast<size_t>(e)], ++hops) {
++    int len = 0;
++    while (len < kMax && e - 1 - len >= kPad && h_[static_cast<size_t>(e - 1 - len)] == at(len)) ++len;
++    if (len < kMin) continue;
++    if (len > best) best = len, *next = h_[static_cast<size_t>(e)], tie = false;
++    else if (len == best && h_[static_cast<size_t>(e)] != *next) tie = true;
++  }
++  if (!best) return 0;
++  // how often the copy was right, by the length of the match (recorded 100K-context runs)
++  const float q = best < 6 ? 0.6f : best < 12 ? 0.8f : best < 16 ? 0.85f : best < 40 ? 0.95f : 0.98f;
++  return tie ? 0.4f * q : q;
++}
++
++int HostDraftTree::build(int32_t anchor, int64_t pos, int rows, const uint64_t *keys, const float *hp, uint64_t key, uint64_t npos, float inv_t, int budget, int32_t *tok,
++                         int *par) {
++  if (h_.back() != anchor) push(anchor);
++  const int D = rows - 1, DX = std::max(D, p.copy_depth), N = std::min(budget, kMaxNodes - 1) + 1;
++  int dep[kMaxNodes] = {}, nx[kMaxNodes] = {}, lim[kMaxNodes] = {};  // lim: the node's candidates
++  float w[kMaxNodes] = {};
++  int32_t ct[kMaxNodes][kCand], path[kMaxNodes];
++  float lp[kMaxNodes][kCand];
++  tok[0] = anchor, par[0] = -1;
++  scores(anchor, keys + kCand, hp + rank_, 0, path, key, npos, inv_t, ct[0], lp[0]);
++  lim[0] = kCand;
++  int n = 1;
++  while (n < N) {
++    int b = -1;
++    float bw = 0;
++    for (int i = 0; i < n; ++i)
++      if (nx[i] < lim[i])
++        if (const float x = w[i] + lp[i][nx[i]]; b < 0 || x > bw) b = i, bw = x;
++    if (b < 0) break;
++    tok[n] = ct[b][nx[b]++], par[n] = b, dep[n] = dep[b] + 1, w[n] = bw;
++    if (dep[n] < DX && n + 1 < N)
++      for (int x = n; x > 0; x = par[x]) path[dep[x] - 1] = tok[x];
++    if (dep[n] < D && n + 1 < N) {
++      lim[n] = kCand;
++      scores(tok[n], keys + static_cast<size_t>(dep[n] + 1) * kCand, hp + static_cast<size_t>(dep[n] + 1) * static_cast<size_t>(rank_), dep[n], path, key, npos, inv_t, ct[n], lp[n]);
++    } else if (dep[n] < DX && n + 1 < N) {
++      if (const float q = copy_next(path, dep[n], &ct[n][0]); q > 0) lim[n] = 1, lp[n][0] = std::log(q);
++    }
++    ++n;
++  }
++  const double at = static_cast<double>(pos) / 1e5, lam = p.bias * et_ / em_, ratio = ea_ / std::max(ep_, 0.1);
++  auto ms = [&](int r) { const int q = std::min((r + 7) / 8, 4) - 1; return p.t0[q] + p.t1[q] * at; };
++  double e = 0, best = -1e30, be = 0;
++  int bn = n;
++  for (int j = 1; j < n; ++j) {
++    e += std::exp(w[j]);
++    if (((j + 1) % 8 == 0 || j + 1 == n) && (p.adapt || j + 1 == n))
++      if (const double v = ratio * e - lam * ms(j + 1); v > best) best = v, bn = j + 1, be = e;
++  }
++  last_pred_ = be, last_ms_ = ms(bn);
++  return bn - 1;
++}
++
++}  // namespace xenithium:arch
+diff --git a/src/arch/common/sources.cmake b/src/arch/common/sources.cmake
+index 452d052..b7078af 100644
+--- a/src/arch/common/sources.cmake
++++ b/src/arch/common/sources.cmake
+@@ -1,4 +1,4 @@
+ # common: code shared by several archs' runtimes.
+ xenithium_arch_sources(
+   HOST   dflash_plan.cpp dspine_head.cpp
+-  DEVICE head_cands.cpp vision.cpp lm_mat.cpp dflash.cpp)
++  DEVICE head_cands.cpp vision.cpp lm_mat.cpp dflash.cpp draft_tree.cpp)
+diff --git a/src/arch/muse/arch.cpp b/src/arch/muse/arch.cpp
+index d673ecf..2e227e2 100644
+--- a/src/arch/muse/arch.cpp
++++ b/src/arch/muse/arch.cpp
+@@ -107,11 +107,13 @@ class Muse final : public model::Arch {
+       want(module + ".weight_shape", {DType::i32}, {2});
+     };
+     const int64_t H = c_.hidden, I = c_.intermediate, QD = static_cast<int64_t>(c_.heads) * c_.head_dim, KD = static_cast<int64_t>(c_.kv_heads) * c_.head_dim;
+-    want_w4("lm_head", c_.vocab, H);
+-    want_w4(T("embed_tokens"), c_.vocab, H);
++    const bool qat_only = ck.find("lm_head.weight_packed") == nullptr;  // norms-only base + the official QAT pack (engine load() checks it)
++    if (!qat_only) want_w4("lm_head", c_.vocab, H);
++    if (!qat_only) want_w4(T("embed_tokens"), c_.vocab, H);
+     want(T("norm.weight"), {DType::bf16}, {H});
+     for (int l = 0; l < c_.layers; ++l) {
+       for (const char *n : kLayerNorms) want(L(l, std::string(n) + ".weight"), {DType::bf16}, {H});
++      if (qat_only) continue;
+       want_w4(L(l, "self_attn.q_proj"), QD, H);
+       want_w4(L(l, "self_attn.k_proj"), KD, H);
+       want_w4(L(l, "self_attn.v_proj"), KD, H);
+@@ -171,8 +173,9 @@ class Muse final : public model::Arch {
+     auto qblks = [](const std::string &module) { return module + ".qblocks"; };
+     const bool is_mix = ck.find(qblks(T("embed_tokens"))) != nullptr || ck.find(qblks("lm_head")) != nullptr ||
+                         (c_.layers > 0 && ck.find(qblks(L(0, "self_attn.q_proj"))) != nullptr);
++    const bool qat_only = ck.find(packed("lm_head")) == nullptr;
+     auto add_w4_opt = [&](const std::string &mod, S::Split split, Component comp, int layer, std::string key) {
+-      if (is_mix && !ck.find(packed(mod))) return;
++      if ((is_mix || qat_only) && !ck.find(packed(mod))) return;
+       add(packed(mod), split, S::Store::w4, comp, layer, std::move(key));
+     };
+     const auto R = S::Store::raw;
+@@ -190,7 +193,7 @@ class Muse final : public model::Arch {
+       add_w4_opt(L(l, "self_attn.v_proj"), S::Split::rows, Component::attention, l, P + "v");
+       add_w4_opt(L(l, "self_attn.gate_proj"), S::Split::rows, Component::attention, l, P + "gate");
+       add_w4_opt(L(l, "self_attn.o_proj"), S::Split::cols, Component::attention, l, P + "o");
+-      if (!is_mix || ck.find(packed(L(l, "mlp.gate_proj")))) {
++      if (!(is_mix || qat_only) || ck.find(packed(L(l, "mlp.gate_proj")))) {
+         add(packed(L(l, "mlp.gate_proj")), S::Split::rows, S::Store::w4, Component::dense_mlp, l, P + "mlp_gu");  // [gate | up]
+         append({packed(L(l, "mlp.up_proj"))});
+       }
+diff --git a/src/arch/muse/engine_kernels.cpp b/src/arch/muse/engine_kernels.cpp
+index eb17bb7..bb05de4 100644
+--- a/src/arch/muse/engine_kernels.cpp
++++ b/src/arch/muse/engine_kernels.cpp
+@@ -1,3 +1,4 @@
++#include "xenithium/kernels/gemm/qat_rows.hpp"
+ #include <cstring>
+ // Xenithium · muse arch: the B70 (SYCL) small kernels of the engine path.
+ // Changed in 2026 by nxtlvltech: new file for the GPU path (not upstream; see NOTICE, CHANGES.md).
+@@ -6,6 +7,7 @@
+ #include <cmath>
+ #include <cstdint>
+ #include <stdexcept>
++#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+ 
+ namespace xenithium::arch::muse::gpu {
+ namespace {
+@@ -49,6 +51,11 @@ inline float butterfly16(sycl::sub_group sg, float v) {
+ // One W4 ct_zp g32 code: block (g, t) byte (kp*16 + lane) holds codes k = 128 g + 2 kp and + 1 of row t*16 + lane.
+ // Returns w = bf16_round((q - z) * s) for (row r, k index kk).
+ inline float w4_value(const W4E &m, int r, int kk) {
++  if (m.qoff) {
++    const uint8_t b = m.w[static_cast<size_t>(r) * (m.k >> 1) + (kk >> 1)];
++    const size_t g256 = static_cast<size_t>(r) * (m.k >> 8) + (kk >> 8);
++    return (static_cast<float>((kk & 1) ? (b >> 4) : (b & 15)) + static_cast<float>(m.qoff[g256])) * static_cast<float>(m.scales[g256]);
++  }
+   const int g = kk >> 7, kg = kk & 127, t = r >> 4, lane = r & 15;
+   const uint8_t byte = m.w[(static_cast<size_t>(g) * (m.n >> 4) + t) * 1024 + (kg >> 1) * 16 + lane];
+   const int q = (kg & 1) ? (byte >> 4) : (byte & 15);
+@@ -62,6 +69,8 @@ inline float w4_value(const W4E &m, int r, int kk) {
+ 
+ // ---- embedding: W4 dequant + weight-less RMSNorm ----------------------------------------------------------------
+ namespace {
++// These run between 256-GRF kernels (GEMMs, attention): a change of GRF mode costs ~1.2 us each way.
++constexpr auto kGrf256 = sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+ class EmbedNormK;
+ }
+ void embed_norm(sycl::queue &q, const W4E &embed, const int32_t *ids, int rows, float eps, bf16 *res) {
+@@ -637,7 +646,7 @@ void qk_prep_i8(sycl::queue &q, const float *q_in, const float *k_in, const floa
+   const int64_t stride_v = ld_v > 0 ? ld_v : static_cast<int64_t>(kv_heads) * head_dim;
+   q.submit([&](sycl::handler &cgh) {
+     sycl::local_accessor<float, 1> red(sycl::range<1>(64), cgh);
+-    cgh.parallel_for<QkPrepI8K>(sycl::nd_range<1>(static_cast<size_t>(rows) * groups * half, half), [=](sycl::nd_item<1> it) {
++    cgh.parallel_for<QkPrepI8K>(sycl::nd_range<1>(static_cast<size_t>(rows) * groups * half, half), kGrf256, [=](sycl::nd_item<1> it) {
+       const int tid = static_cast<int>(it.get_local_id(0));
+       const int64_t gid = static_cast<int64_t>(it.get_group(0));
+       const int hi = static_cast<int>(gid % groups);
+@@ -1060,7 +1069,8 @@ void gate_apply_strided_qat_prequant(sycl::queue &q, const bf16 *attn, const flo
+   const int ng = cols / 256;
+   const int ng_pad = (ng + 15) & ~15;
+   constexpr int kWg = 64;
+-  q.parallel_for<GateApplyStridedQatPrequantK>(sycl::nd_range<1>(static_cast<size_t>(rows) * ng * kWg, kWg), [=](sycl::nd_item<1> it) {
++  const bool dec = kernels::qat_rows_use(rows);
++  q.parallel_for<GateApplyStridedQatPrequantK>(sycl::nd_range<1>(static_cast<size_t>(rows) * ng * kWg, kWg), kGrf256, [=](sycl::nd_item<1> it) {
+     const size_t grp = it.get_group(0);
+     const int lid = static_cast<int>(it.get_local_id(0));
+     const int r = static_cast<int>(grp / ng);
+@@ -1087,8 +1097,8 @@ void gate_apply_strided_qat_prequant(sycl::queue &q, const bf16 *attn, const flo
+     const float rsum = sycl::reduce_over_group(it.get_group(), lsum, sycl::plus<float>());
+     const float s = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+     const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+-    if (lid == 0) {
+-      sa[grp] = s;
++    if (lid == 0) sa[grp] = s;
++    if (lid == 0 && !dec) {
+       const size_t row_off = static_cast<size_t>(r) * ng_pad;
+       rs_bf16[row_off + g] = f2b(rsum);
+       if (g == 0) {
+@@ -1096,12 +1106,19 @@ void gate_apply_strided_qat_prequant(sycl::queue &q, const bf16 *attn, const flo
+       }
+     }
+     int8_t *dst = aq + static_cast<size_t>(r) * cols + col0;
++    int isum = 0;
+ #pragma unroll
+     for (int i = 0; i < 4; ++i) {
+       float qv = sycl::rint(v[i] * inv);
+       if (qv > 127.0f) qv = 127.0f;
+       if (qv < -127.0f) qv = -127.0f;
+-      dst[i] = static_cast<int8_t>(static_cast<int>(qv));
++      const int qi = static_cast<int>(qv);
++      isum += qi;
++      dst[dec ? kernels::qat_rows_perm(lid * 4 + i) - lid * 4 : i] = static_cast<int8_t>(qi);
++    }
++    if (dec) {  // the exact sum of the quantised activations (qat_rows.hpp)
++      const int tot = sycl::reduce_over_group(it.get_group(), isum, sycl::plus<int>());
++      if (lid == 0) reinterpret_cast<float *>(rs_bf16)[grp] = s * static_cast<float>(tot);
+     }
+   });
+ }
+@@ -1236,13 +1253,14 @@ void swiglu(sycl::queue &q, const float *gu, int inter, int rows, bf16 *h) {
+   });
+ }
+ 
+-void swiglu_qat_prequant(sycl::queue &q, const float *gu, int inter, int rows, int8_t *aq, float *sa, bf16 *rs_bf16) {
++void swiglu_qat_prequant(sycl::queue &q, const float *gu, int inter, int rows, int8_t *aq, float *sa, bf16 *rs_bf16, bool gu_bf16) {
+   if (rows < 1 || inter < 256 || (inter % 256) != 0)
+     throw std::invalid_argument("swiglu_qat_prequant: invalid dims");
+   const int ng = inter / 256;
+   const int ng_pad = (ng + 15) & ~15;
+   constexpr int kWg = 64;
+-  q.parallel_for<SwiGluQatPrequantK>(sycl::nd_range<1>(static_cast<size_t>(rows) * ng * kWg, kWg), [=](sycl::nd_item<1> it) {
++  const bool dec = kernels::qat_rows_use(rows);
++  q.parallel_for<SwiGluQatPrequantK>(sycl::nd_range<1>(static_cast<size_t>(rows) * ng * kWg, kWg), kGrf256, [=](sycl::nd_item<1> it) {
+     const size_t grp = it.get_group(0);
+     const int lid = static_cast<int>(it.get_local_id(0));
+     const int r = static_cast<int>(grp / ng);
+@@ -1250,8 +1268,15 @@ void swiglu_qat_prequant(sycl::queue &q, const float *gu, int inter, int rows, i
+     const int col0 = g * 256 + lid * 4;
+     const size_t row_off2 = static_cast<size_t>(r) * (static_cast<size_t>(2) * inter);
+     float gtmp[4], utmp[4];
+-    std::memcpy(gtmp, gu + row_off2 + col0, sizeof(gtmp));
+-    std::memcpy(utmp, gu + row_off2 + inter + col0, sizeof(utmp));
++    if (gu_bf16) {
++      const auto *gb = reinterpret_cast<const uint16_t *>(gu) + row_off2 + col0;
++      sycl::vec<uint16_t, 4> gh, uh;
++      std::memcpy(&gh, gb, 8), std::memcpy(&uh, gb + inter, 8);
++      for (int i = 0; i < 4; ++i) gtmp[i] = __builtin_bit_cast(float, static_cast<uint32_t>(gh[i]) << 16), utmp[i] = __builtin_bit_cast(float, static_cast<uint32_t>(uh[i]) << 16);
++    } else {
++      std::memcpy(gtmp, gu + row_off2 + col0, sizeof(gtmp));
++      std::memcpy(utmp, gu + row_off2 + inter + col0, sizeof(utmp));
++    }
+     float v[4];
+     float lamax = 0.0f, lsum = 0.0f;
+ #pragma unroll
+@@ -1268,8 +1293,8 @@ void swiglu_qat_prequant(sycl::queue &q, const float *gu, int inter, int rows, i
+     const float rsum = sycl::reduce_over_group(it.get_group(), lsum, sycl::plus<float>());
+     const float s = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+     const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+-    if (lid == 0) {
+-      sa[grp] = s;
++    if (lid == 0) sa[grp] = s;
++    if (lid == 0 && !dec) {
+       const size_t row_off = static_cast<size_t>(r) * ng_pad;
+       rs_bf16[row_off + g] = f2b(rsum);
+       if (g == 0) {
+@@ -1277,12 +1302,19 @@ void swiglu_qat_prequant(sycl::queue &q, const float *gu, int inter, int rows, i
+       }
+     }
+     int8_t *dst = aq + static_cast<size_t>(r) * inter + col0;
++    int isum = 0;
+ #pragma unroll
+     for (int i = 0; i < 4; ++i) {
+       float qv = sycl::rint(v[i] * inv);
+       if (qv > 127.0f) qv = 127.0f;
+       if (qv < -127.0f) qv = -127.0f;
+-      dst[i] = static_cast<int8_t>(static_cast<int>(qv));
++      const int qi = static_cast<int>(qv);
++      isum += qi;
++      dst[dec ? kernels::qat_rows_perm(lid * 4 + i) - lid * 4 : i] = static_cast<int8_t>(qi);
++    }
++    if (dec) {  // the exact sum of the quantised activations (qat_rows.hpp)
++      const int tot = sycl::reduce_over_group(it.get_group(), isum, sycl::plus<int>());
++      if (lid == 0) reinterpret_cast<float *>(rs_bf16)[grp] = s * static_cast<float>(tot);
+     }
+   });
+ }
+diff --git a/src/arch/muse/engine_kernels.hpp b/src/arch/muse/engine_kernels.hpp
+index 3133e80..40f8d05 100644
+--- a/src/arch/muse/engine_kernels.hpp
++++ b/src/arch/muse/engine_kernels.hpp
+@@ -22,6 +22,9 @@ struct W4E {
+   const sycl::half *scales = nullptr;  // fp16 [k/32][n]
+   const uint8_t *zeros = nullptr;      // uint8 [k/64][n]: low nibble = group 2h, high nibble = group 2h + 1
+   int n = 0, k = 0;
++  // The official INT4 QAT embedding (qat/embed.bin): codes row-major [n][k/2] in w (low nibble = even k), fp16 scales [n][k/256] in
++  // scales, fp16 fractional offsets [n][k/256] here; weight = (code + offset) * scale. zeros is unused then.
++  const sycl::half *qoff = nullptr;
+ };
+ 
+ // res[row] = weight-less RMSNorm(embed row ids[row] dequantised from W4), bf16 [rows][k].
+@@ -116,7 +119,7 @@ void argmax_val_rows(sycl::queue &q, const float *logits, int rows, int n, int32
+ 
+ // h = bf16(silu(bf16(g)) * bf16(u)) from the fp32 [rows][2 inter] gate | up projection.
+ void swiglu(sycl::queue &q, const float *gu, int inter, int rows, bf16 *h);
+-void swiglu_qat_prequant(sycl::queue &q, const float *gu, int inter, int rows, int8_t *aq, float *sa, bf16 *rs_bf16);
++void swiglu_qat_prequant(sycl::queue &q, const float *gu, int inter, int rows, int8_t *aq, float *sa, bf16 *rs_bf16, bool gu_bf16 = false);  // gu_bf16: gu holds bf16
+ 
+ // dst[i] = float(src[i]): the two-card sum's bf16 output back to fp32 for post_norm_add (TP2).
+ void bf16_to_f32(sycl::queue &q, const bf16 *src, float *dst, size_t n);
+diff --git a/src/arch/muse/engine_model.cpp b/src/arch/muse/engine_model.cpp
+index 15516e3..267d86c 100644
+--- a/src/arch/muse/engine_model.cpp
++++ b/src/arch/muse/engine_model.cpp
+@@ -44,6 +44,8 @@
+ #include "xenithium/arch/common/dense_hint.hpp"
+ #include "xenithium/arch/common/gpu_sample.hpp"
+ #include "xenithium/arch/common/lm_mat.hpp"
++#include "xenithium/kernels/gemm/qat_rows.hpp"
++#include "xenithium/kernels/attention/muse_glob.hpp"
+ #include "xenithium/kernels/rows.hpp"
+ #include "xenithium/arch/muse/arch.hpp"
+ #include "xenithium/kernels/attention/gqa.hpp"
+@@ -155,6 +157,7 @@ struct EngineModel::Impl {
+   bool qat_full = false;
+   bool qat_onednn = false;
+   bool qat_head = false;
++  bool qat_only = false;  // base pack holds norms only; every matrix (embedding and head too) is the official QAT grid
+   struct LayerW {
+     W4E q, k, v, gate, o, mlp_gu, mlp_down;                 // this card's g32 slice
+     QatMat q4, k4, v4, gate4, qkvg4, o4, mlp_gu4, down4;  // QAT g256 (qkvg4 fused when onednn=1)
+@@ -178,7 +181,7 @@ struct EngineModel::Impl {
+     bool row_split = false;
+     int32_t *page_table_loc = nullptr, *page_table_glob = nullptr, *pos_word_d = nullptr;
+     bf16 *res = nullptr, *xn = nullptr, *q_b = nullptr, *attn_b = nullptr, *ffn_b = nullptr, *ob = nullptr;
+-    float *q_f = nullptr, *k_f = nullptr, *v_f = nullptr, *gate_f = nullptr, *qkvg_f = nullptr, *o_f = nullptr, *gu_f = nullptr, *logits_d = nullptr;
++    float *q_f = nullptr, *k_f = nullptr, *v_f = nullptr, *gate_f = nullptr, *qkvg_f = nullptr, *o_f = nullptr, *o_f2 = nullptr, *gu_f = nullptr, *logits_d = nullptr;
+     int32_t *ids_d = nullptr;
+     uint32_t *inbox = nullptr, *hop1_inbox = nullptr, *error = nullptr;
+     kernels::PairRowsWire wire;
+@@ -239,6 +242,10 @@ struct EngineModel::Impl {
+   bool step_graph_new = false;  // the last run recorded its step graph (step_recorded: not a step time), step_rows > 16 only
+   double cost_c0 = 16.0, cost_c1 = 0.36;  // spec_cost: ms = c0 + c1 x rows (XEN_MUSE_STEP_COST="c0,c1")
+   int copy_max_rows = 16;
++  // muse_glob_attn (int8 KV, one card, one sequence): XEN_MUSE_GLOB=0 off, XEN_MUSE_GLOB_CUT, XEN_MUSE_GLOB_UNITS
++  bool glob_fast = [] { const char *e = std::getenv("XEN_MUSE_GLOB"); return !e || std::atoi(e) != 0; }();
++  float glob_cut = [] { const char *e = std::getenv("XEN_MUSE_GLOB_CUT"); return e ? static_cast<float>(std::atof(e)) : 16.f; }();
++  int glob_units = [] { const char *e = std::getenv("XEN_MUSE_GLOB_UNITS"); return e ? std::atoi(e) : 16; }();
+   bool logits_on_device = false;
+   bool verify_logits_in_gu = false;
+   std::vector<std::vector<int>> tree_parents_;
+@@ -1068,6 +1075,9 @@ struct EngineModel::Impl {
+         }
+       }
+     }
++    qat_only = !mix_on && ck.find("lm_head.weight_packed") == nullptr;
++    if (qat_only && !(qat_full && qat_onednn && qat_head))
++      fail("a norms-only base pack needs the QAT pack for every matrix: XEN_MUSE_QAT_DIR, XEN_MUSE_QAT_FULL=1, XEN_MUSE_QAT_HEAD=1 (oneDNN on)");
+     if (C == 4 && (!qat_full || !qat_onednn))
+       fail("Muse TP4 requires XEN_MUSE_QAT_FULL=1 with oneDNN QAT g256 pack (leave XEN_MUSE_QAT_ONEDNN unset or 1)");
+     model::DeployParams dp;
+@@ -1413,6 +1423,7 @@ struct EngineModel::Impl {
+               kernels::onednn_qat_g256_repack(qc, tmp_w[static_cast<size_t>(c)], qm.s, tmp_o[static_cast<size_t>(c)], n_qkvg, D,
+                                               const_cast<uint8_t *>(qm.w), cb);
+               qc.wait();
++              if (kernels::qat_rows_use(1)) kernels::qat_rows_adopt(qc, n_qkvg, D, const_cast<uint8_t *>(qm.w), qm.s, tmp_o[static_cast<size_t>(c)]);
+               qm.corr = cb;
+               qm.o = nullptr;
+             }
+@@ -1432,6 +1443,7 @@ struct EngineModel::Impl {
+             kernels::onednn_qat_g256_repack(qc, tmp_w[static_cast<size_t>(c)], m.s, tmp_o[static_cast<size_t>(c)], nc, kc,
+                                             const_cast<uint8_t *>(m.w), cb);
+             qc.wait();
++            if (kernels::qat_rows_use(1)) kernels::qat_rows_adopt(qc, nc, kc, const_cast<uint8_t *>(m.w), m.s, tmp_o[static_cast<size_t>(c)]);
+             m.corr = cb;
+             m.o = nullptr;
+           } else {
+@@ -1454,6 +1466,28 @@ struct EngineModel::Impl {
+       if (tmp_w[static_cast<size_t>(c)]) sycl::free(tmp_w[static_cast<size_t>(c)], qc);
+       if (tmp_o[static_cast<size_t>(c)]) sycl::free(tmp_o[static_cast<size_t>(c)], qc);
+     }
++    if (qat_only || (std::getenv("XEN_MUSE_QAT_EMBED") && std::string(std::getenv("XEN_MUSE_QAT_EMBED")) == "1")) {
++      const size_t nb = static_cast<size_t>(cfg.vocab) * D / 2, ns = static_cast<size_t>(cfg.vocab) * (D / 256) * 2;
++      const std::string epath = dir + "/embed.bin";
++      std::FILE *ef = std::fopen(epath.c_str(), "rb");
++      if (!ef) fail("qat embed: cannot open " + epath);
++      std::vector<uint8_t> eb(nb), es(ns), eo(ns);
++      const bool ok = std::fread(eb.data(), 1, nb, ef) == nb && std::fread(es.data(), 1, ns, ef) == ns && std::fread(eo.data(), 1, ns, ef) == ns;
++      std::fclose(ef);
++      if (!ok) fail("qat embed: short read " + epath);
++      for (int c = 0; c < C; ++c) {
++        uint8_t *w = alloc<uint8_t>(c, nb);
++        sycl::half *sc = static_cast<sycl::half *>(static_cast<void *>(alloc<uint8_t>(c, ns)));
++        sycl::half *of = static_cast<sycl::half *>(static_cast<void *>(alloc<uint8_t>(c, ns)));
++        upload(c, w, eb.data(), nb);
++        upload(c, sc, es.data(), ns);
++        upload(c, of, eo.data(), ns);
++        W4E e;
++        e.w = w, e.scales = sc, e.qoff = of, e.n = cfg.vocab, e.k = D;
++        cs[static_cast<size_t>(c)].embed = e;
++      }
++      std::fprintf(stderr, "muse: qat g256 embedding loaded from %s\n", epath.c_str());
++    }
+     if (qat_head && qat_onednn) {
+       const int V = cfg.vocab;
+       const int Vl = tp_col ? (V / C) : V;
+@@ -1517,6 +1551,7 @@ struct EngineModel::Impl {
+         upload(c, to, po, nsb_c);
+         kernels::onednn_qat_g256_repack(qc, tw, S.head4.s, to, Vl, D, const_cast<uint8_t *>(S.head4.w), cb);
+         qc.wait();
++        if (kernels::qat_rows_use(1)) kernels::qat_rows_adopt(qc, Vl, D, const_cast<uint8_t *>(S.head4.w), S.head4.s, to);
+         sycl::free(tw, qc);
+         sycl::free(to, qc);
+         S.head4.corr = cb;
+@@ -1556,6 +1591,9 @@ struct EngineModel::Impl {
+       const double tv = std::atof(te);
+       if (tv > 0.0 && tv <= 10.0) dop.tree_temp = tv;
+     }
++    // Coupled tree noise (--drafter-tree-noise on, or XEN_MUSE_TREE_NOISE=1): a sampled request's tree scores carry the target sampler's own
++    // Gumbel draws. The target's token is still argmax(log p + g), so the output distribution does not depend on the drafts.
++    if (const char *tn = std::getenv("XEN_MUSE_TREE_NOISE"); tn && *tn) dop.tree_noise = std::atoi(tn) ? arch::DFlashOptions::TreeNoise::always : arch::DFlashOptions::TreeNoise::off;
+     dop.wide = 1;    // the 16-row block of the Muse assistant (kStepRows16)
+     dop.tree_wide = std::clamp(opts.drafter_tree_wide, 1, wide_tree_rows - 1);
+     dop.profile = (std::getenv("XEN_DFLASH_PROF") != nullptr);
+@@ -1594,6 +1632,7 @@ struct EngineModel::Impl {
+         const QatMat h4 = sp->head4;
+         lm.n = h4.n;
+         lm.k = h4.k;
++        if (kernels::qat_rows_so(h4.w)) tg.strip_head = h4.w;  // the strip layout: DFlash can copy its columns (a smaller draft vocabulary)
+         lm.custom = [sp, h4](sycl::queue &q, int rows, const bf16 *x, float *logits) {
+           if (!sp->qat_aq || !sp->qat_sa || !sp->qat_rs) fail("dflash qat head: qat scratch not allocated");
+           kernels::onednn_qat_g256_quant_rowsum(q, x, rows, h4.k, sp->qat_aq, sp->qat_sa, sp->qat_rs);
+@@ -1725,6 +1764,7 @@ struct EngineModel::Impl {
+       S.gate_f = alloc<float>(c, R * QDl);
+       S.qkvg_f = alloc<float>(c, R * (2 * QDl + 2 * KVDl));
+       S.o_f = alloc<float>(c, R * D);
++      if (C == 1) S.o_f2 = alloc<float>(c, static_cast<size_t>(kernels::kQatRowsMax) * D);
+       S.gu_f = alloc<float>(c, R * 2 * Il);
+       // a verify's head runs on up to head_rows (16..32) in logits_d (long copy-lookup steps > head_rows alias gu_f)
+       const int Vl = row_split ? V : V / C;
+@@ -1984,6 +2024,8 @@ struct EngineModel::Impl {
+     CardState &S = cs[static_cast<size_t>(c)];
+     kernels::onednn_qat_g256_quant_rowsum(fab.compute(static_cast<size_t>(c)), a, rows, k, S.qat_aq, S.qat_sa, S.qat_rs);
+   }
++  // the matrix after the next GEMM (qat_rows.hpp)
++  void next_mat(const QatMat &m) { if (m.w && kernels::qat_rows_so(m.w)) kernels::qat_rows_next(m.w, m.n, m.k); }
+   void gemm(int c, const W4E &w, const QatMat *q4, const mix::MixMat *mm, const bf16 *a, float *cout, int rows, int ldc) {
+     sycl::queue &q = fab.compute(static_cast<size_t>(c));
+     if (mm && mm->valid()) {
+@@ -2372,6 +2414,7 @@ struct EngineModel::Impl {
+         sycl::queue &q = fab.compute(static_cast<size_t>(c));
+         const bool fused_qkvg = can_qat_qkvg(c, l);
+         if (fused_qkvg) {
++          next_mat(w.o4);
+           kernels::onednn_qat_g256_gemm(q, cnt, w.qkvg4.n, w.qkvg4.k, S.qat_aq, S.qat_sa, S.qat_rs,
+                                         w.qkvg4.w, w.qkvg4.s, w.qkvg4.corr, S.qkvg_f, QKVGl);
+         } else {
+@@ -2464,7 +2507,19 @@ struct EngineModel::Impl {
+           const int spg = S.slot_pages[static_cast<size_t>(l)];
+           gc.max_tokens = static_cast<int>(max_ctx);
+           gc.ring_pages = S.ring_pages[static_cast<size_t>(l)];
+-          if (sp.multi_slot) {
++          static const int loc_units = [] { const char *e = std::getenv("XEN_MUSE_LOC_UNITS"); return e ? std::atoi(e) : 0; }();  // the windowed layers on muse_glob.cpp (0 = off)
++          if ((!local || loc_units > 0) && kv_i8 && glob_fast && !sp.multi_slot && sp.decode_head && cnt <= 32 && C == 1) {
++            kernels::MuseGlobArgs ga;
++            ga.rows = cnt, ga.units = local ? loc_units : glob_units, ga.cut = glob_cut;
++            ga.k = S.kv_k8[static_cast<size_t>(l)], ga.v = S.kv_v8[static_cast<size_t>(l)];
++            ga.ks = S.kv_ks[static_cast<size_t>(l)], ga.vs = S.kv_vs[static_cast<size_t>(l)];
++            ga.pages = pt_base + static_cast<size_t>(sp.slot0) * spg;
++            ga.pos_word = S.pos_word_d;
++            ga.ancm = sp.is_tree ? S.tree_ancm_d : nullptr;
++            if (local) ga.window = static_cast<int>(cfg.sliding_window), ga.ring = S.ring_pages[static_cast<size_t>(l)], ga.depths = sp.is_tree ? S.tree_depths_d : nullptr;
++            ga.q = S.q_b, ga.out = S.attn_b;
++            kernels::muse_glob_attn(q, ga);
++          } else if (sp.multi_slot) {
+             gc.pages = pt_base;
+             gc.slot_pages = spg;
+             kernels::gqa_attn_fa_muse(q, as, cnt, gc, S.pos_word_d, reinterpret_cast<const kernels::gqa_bf16 *>(S.q_b),
+@@ -2474,6 +2529,9 @@ struct EngineModel::Impl {
+             gc.pages = pt_base + static_cast<size_t>(sp.slot0) * spg;
+             gc.slot_pages = 0;
+             const bool wide_t = sp.is_tree && cnt > 16;
++            static const int pf_kb = [] { const char *e = std::getenv("XEN_MUSE_ATTN_PF_KB"); return e && *e ? std::atoi(e) : 0; }();  // (slower, E49) L2 prefetch of o's weights under the windowed attention
++            const auto &o4 = S.layers[static_cast<size_t>(l)].o4;
++            if (local && C == 1 && cnt <= kernels::kQatRowsMax && o4.w && kernels::qat_rows_so(o4.w)) kernels::gqa_attn_fa_next(o4.w, o4.n, o4.k, pf_kb);
+             kernels::gqa_attn_fa_muse(q, as, cnt, gc, S.pos_word_d, reinterpret_cast<const kernels::gqa_bf16 *>(S.q_b),
+                                       reinterpret_cast<kernels::gqa_bf16 *>(S.attn_b), local,
+                                       (sp.is_tree && !wide_t) ? S.tree_rec_d : nullptr, nullptr, 0,
+@@ -2500,7 +2558,10 @@ struct EngineModel::Impl {
+           else
+             gpu::gate_apply_strided_qat_prequant(q, S.attn_b, S.qkvg_f + QDl + 2 * KVDl, cnt, QDl, QKVGl,
+                                                  S.qat_aq, S.qat_sa, S.qat_rs);
++          next_mat(w.mlp_gu4);
++          if (S.o_f2 && fuse_pair_norm && C == 1 && kernels::qat_rows_use(cnt)) kernels::qat_rows_split_to(S.o_f2);  // the post-norm below adds the halves
+           if (!lane_here) gemm(c, w.o, &w.o4, &w.o_m, S.attn_b, S.o_f, cnt, D);
++          kernels::qat_rows_split_to(nullptr);
+         } else {
+           if (kv_i4)
+             gpu::gate_apply_unrot128_strided(q, S.attn_b, fused_qkvg ? (S.qkvg_f + QDl + 2 * KVDl) : S.gate_f,
+@@ -2590,6 +2651,9 @@ struct EngineModel::Impl {
+       for (int c = 0; c < C; ++c) {
+         CardState &S = cs[static_cast<size_t>(c)];
+         LayerW &w = S.layers[static_cast<size_t>(l)];
++        next_mat(w.down4);
++        if (C == 1 && qat_used(S.rows_c) && kernels::qat_rows_use(S.rows_c) && qat_onednn && w.down4.corr != nullptr && !w.mlp_down_m.valid() && S.qat_aq != nullptr && S.qat_sa != nullptr && S.qat_rs != nullptr)
++          kernels::qat_rows_allow_bf16();
+         gemm(c, w.mlp_gu, qat_used(S.rows_c) ? &w.mlp_gu4 : nullptr, &w.mlp_gu_m, S.xn, S.gu_f, S.rows_c, 2 * mlp_il[static_cast<size_t>(c)]);
+       }
+       if (do_p) { for (int cc = 0; cc < C; ++cc) sync_q(cc); auto t1 = now(); PA.mlp_gu_ms += ms(t0, t1); t0 = t1; }
+@@ -2601,7 +2665,7 @@ struct EngineModel::Impl {
+         sycl::queue &q = fab.compute(static_cast<size_t>(c));
+         const bool fused_swiglu_q = qat_used(cnt) && qat_onednn && w.down4.corr != nullptr && !w.mlp_down_m.valid() && S.qat_aq != nullptr && S.qat_sa != nullptr && S.qat_rs != nullptr;
+         if (fused_swiglu_q) {
+-          gpu::swiglu_qat_prequant(q, S.gu_f, Il_c, cnt, S.qat_aq, S.qat_sa, S.qat_rs);
++          gpu::swiglu_qat_prequant(q, S.gu_f, Il_c, cnt, S.qat_aq, S.qat_sa, S.qat_rs, kernels::qat_rows_bf16());
+         } else {
+           gpu::swiglu(q, S.gu_f, Il_c, cnt, S.ffn_b);
+         }
+@@ -2614,7 +2678,10 @@ struct EngineModel::Impl {
+         const int Il_c = mlp_il[static_cast<size_t>(c)];
+         const bool fused_swiglu_q = qat_used(cnt) && qat_onednn && w.down4.corr != nullptr && !w.mlp_down_m.valid() && S.qat_aq != nullptr && S.qat_sa != nullptr && S.qat_rs != nullptr;
+         if (!fused_swiglu_q) qat_prequant(c, S.ffn_b, cnt, Il_c);
++        next_mat(l + 1 < cfg.layers ? S.layers[static_cast<size_t>(l + 1)].qkvg4 : S.head4);
++        if (S.o_f2 && fused_swiglu_q && fuse_pair_norm && C == 1 && kernels::qat_rows_use(cnt)) kernels::qat_rows_split_to(S.o_f2);
+         if (!lane_here) gemm(c, w.mlp_down, &w.down4, &w.mlp_down_m, S.ffn_b, S.o_f, cnt, D);
++        kernels::qat_rows_split_to(nullptr);
+       }
+       if (do_p) { for (int cc = 0; cc < C; ++cc) sync_q(cc); auto t1 = now(); PA.mlp_dn_ms += ms(t0, t1); t0 = t1; }
+       if (fuse_pair_norm) {
+@@ -2851,6 +2918,16 @@ struct EngineModel::Impl {
+   }
+ };
+ 
++void EngineModel::debug_set_pos(int slot, int64_t pos) { impl_->pos[static_cast<size_t>(slot)] = pos; }
++void EngineModel::debug_set_glob(float cut, int units) {
++  for (int c = 0; c < impl_->C; ++c) impl_->fab.compute(static_cast<size_t>(c)).wait();
++  impl_->step_graphs.clear();
++  impl_->glob_cut = cut;
++  if (units > 0) impl_->glob_units = units;
++}
++void EngineModel::prof_print(const char *name) { if (impl_->prof) impl_->p_ver.print(name); }
++void EngineModel::prof_reset() { impl_->p_dec = {}, impl_->p_ver = {}; }
++
+ int step_rows_env() {
+   const char *e = std::getenv("XEN_MUSE_STEP_ROWS");
+   const int v = e ? std::atoi(e) : 16;
+@@ -3159,6 +3236,18 @@ void EngineModel::step(const std::vector<int> &slots, const int32_t *tokens) {
+   for (int k = 0; k < N; ++k) impl_->pos[static_cast<size_t>(slots[static_cast<size_t>(k)])] = p0s[static_cast<size_t>(k)] + 1;
+ }
+ 
++void EngineModel::draft_text(int slot, const std::vector<int32_t> &prompt) {
++  if (impl_->dflash && slot == 0 && impl_->num_slots == 1) impl_->dflash->text_begin(prompt.data(), prompt.size());
++}
++
++void EngineModel::draft_tops(int slot, int rows, int ntop, const int32_t *ids, const float *lps) {
++  if (impl_->dflash && slot == 0 && impl_->num_slots == 1) impl_->dflash->text_tops(rows, ntop, ids, lps);
++}
++
++void EngineModel::draft_picks(int slot, int rows, const int32_t *tokens, const int *parents, const int32_t *picks) {
++  if (impl_->dflash && slot == 0 && impl_->num_slots == 1) impl_->dflash->text_picks(rows, tokens, parents, picks);
++}
++
+ void EngineModel::draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) {
+   if (impl_->dflash && slot >= 0 && slot < impl_->num_slots) impl_->dflash->set_noise(slot, key, pos, inv_t);
+ }
+@@ -3233,7 +3322,7 @@ void EngineModel::verify(const std::vector<SpecSeg> &segs) {
+         const int p = g.parent[j];
+         if (p < 0 || p >= j) fail("verify: invalid tree parent");
+         depths[j] = depths[p] + 1;
+-        if (depths[j] >= kernels::kTreeRows) fail("verify: tree depth exceeds 15");
++        if (depths[j] >= (wide_tree ? kernels::kWideTreeRows : kernels::kTreeRows)) fail("verify: tree depth");
+         ancm[j] = ancm[p] | (1u << j);
+         if (sr <= 16) tw |= static_cast<uint64_t>(p & 15) << (4 * j);
+       }
+@@ -3245,6 +3334,10 @@ void EngineModel::verify(const std::vector<SpecSeg> &segs) {
+           sycl::queue &qc = impl_->fab.compute(static_cast<size_t>(c));
+           std::memcpy(S.tree_depths_h, depths, static_cast<size_t>(sr) * sizeof(int32_t));
+           qc.memcpy(S.tree_depths_d, S.tree_depths_h, static_cast<size_t>(sr) * sizeof(int32_t));
++          if (!wide_tree) {  // muse_glob_attn reads the ancestor masks at every tree size
++            std::memcpy(S.tree_ancm_h, ancm, static_cast<size_t>(sr) * sizeof(uint32_t));
++            qc.memcpy(S.tree_ancm_d, S.tree_ancm_h, static_cast<size_t>(sr) * sizeof(uint32_t));
++          }
+           if (wide_tree) {
+             std::memcpy(S.tree_ancm_h, ancm, static_cast<size_t>(sr) * sizeof(uint32_t));
+             qc.memcpy(S.tree_ancm_d, S.tree_ancm_h, static_cast<size_t>(sr) * sizeof(uint32_t));
+@@ -3340,7 +3433,8 @@ std::vector<std::vector<int32_t>> EngineModel::accept(const std::vector<SpecAcce
+     return out;
+   }
+   if (R < 1 || (!wide_tree && total_R > impl_->step_rows) || (wide_tree && total_R > impl_->wide_tree_rows)) fail("accept: invalid verify rows");
+-  const int ctx_R = wide_tree ? 16 : R;
++  // a path past the drafter's block (HostDraftTree's copies): the drafter reads every verified row as context, else the first 16
++  const int ctx_R = wide_tree && a[0].n <= 16 ? 16 : R;
+   const int stage_n = wide_tree ? ctx_R : total_R;
+   int feat_map[arch::DFlash::kRows] = {};
+   for (int r = 0; r < stage_n; ++r) feat_map[r] = r;
+@@ -3351,8 +3445,6 @@ std::vector<std::vector<int32_t>> EngineModel::accept(const std::vector<SpecAcce
+     const int slot = impl_->verify_slots[static_cast<size_t>(i)];
+     const int64_t p0 = impl_->verify_p0s[static_cast<size_t>(i)];
+     if (x.n < 1 || x.n > R || !x.next) fail("accept: rows/keep");
+-    // Block-16 DFlash-2 trees have depth <= 15 (enforced in verify()), so any accepted root-to-leaf path has x.n <= 16.
+-    if (wide_tree && x.n > 16) fail("accept: wide tree accepted path exceeds 16 rows");
+     if (x.path) {
+       bool off_chain = false;
+       for (int r = 0; r < x.n; ++r) {
+@@ -3426,6 +3518,8 @@ std::vector<std::vector<int32_t>> EngineModel::accept(const std::vector<SpecAcce
+         const SpecAccept &x = a[static_cast<size_t>(idx)];
+         part.push_back(arch::DFlash::Seg{slot, impl_->verify_p0s[static_cast<size_t>(idx)], impl_->pos[static_cast<size_t>(slot)], x.next[x.n - 1]});
+       }
++      if (part.size() == 1) impl_->dflash->text_commit(a[static_cast<size_t>(ia + i0)].next, a[static_cast<size_t>(ia + i0)].n);
++      if (part.size() == 1) impl_->dflash->dump_tokens(a[static_cast<size_t>(ia + i0)].next, a[static_cast<size_t>(ia + i0)].n);
+       auto res = impl_->dflash->pass(part, ctx_R, block, (ia + i0) * ctx_R, step_seqs);
+       for (int j = i0; j < i1; ++j) {
+         const int idx = ia + j;
+diff --git a/src/core/batch_engine.cpp b/src/core/batch_engine.cpp
+index 282bb1b..3de6da8 100644
+--- a/src/core/batch_engine.cpp
++++ b/src/core/batch_engine.cpp
+@@ -713,10 +713,39 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
+   const auto t_pk = timers ? clock::now() : t_step;
+   // Direct GPU sampling fast path for spec_step (no constraints/logprobs/penalties).
+   bool gpu_sampled = false;
++  // Relaxed acceptance (XEN_ACCEPT_SLACK=d, nats; default 0 = exact): a drafted token within d of the exact draw's
++  // score is taken instead, so every token's probability stays within a factor e^-d..e^d of exact sampling.
++  // XEN_ACCEPT_SHADOW="d1,d2,..": exact output, the relaxed walks are only counted and logged.
++  static const std::vector<float> slack_grid = [] {
++    std::vector<float> v;
++    const char *live = std::getenv("XEN_ACCEPT_SLACK"), *sh = std::getenv("XEN_ACCEPT_SHADOW");
++    if (live && std::atof(live) > 0) v.push_back(static_cast<float>(std::atof(live)));
++    else if (sh && *sh) for (char *c = const_cast<char *>(sh); *c;) { char *e; const float x = std::strtof(c, &e); if (e == c) break; v.push_back(x), c = e + (*e == ','); }
++    return v;
++  }();
++  static const bool slack_live = [] { const char *e = std::getenv("XEN_ACCEPT_SLACK"); return e && std::atof(e) > 0; }();
++  const std::vector<float> &slack_d = slack_grid;
++  const int nslack = static_cast<int>(slack_d.size());
++  std::vector<int32_t> slack_favor(nslack ? static_cast<size_t>(rows) * 32 : 0), slack_alt(static_cast<size_t>(rows * nslack));
++  std::vector<float> slack_dlp(static_cast<size_t>(rows * nslack));
++  constexpr int kTops = 8;  // the target's best tokens per verified row: evidence for the next drafts (draft_tops)
++  std::vector<int32_t> tops_id;
++  std::vector<float> tops_lp;
+   if (gpu_sample_ok) {
+     if (true) {
+       std::vector<StepModel::GpuSampleReq> greqs(static_cast<size_t>(rows));
+       for (auto &g : greqs) g.temperature = 0.0f;
++      if (N == 1 && is_tree[0] && nslack > 0) {  // each row's drafted tokens (its children in the tree)
++        const Req &r = *active_[dec[0]];
++        for (int j = 0; j < rows; ++j) {
++          int32_t *f = &slack_favor[static_cast<size_t>(j) * 32];
++          int n = 0;
++          for (int x = j + 1; x < rows && n < 32; ++x)
++            if (r.tree[static_cast<size_t>(x)] == j) f[n++] = segs[0].tokens[x];
++          auto &g = greqs[static_cast<size_t>(j)];
++          g.favor = f, g.nfavor = n, g.slack = slack_d.data(), g.nslack = nslack, g.alt = &slack_alt[static_cast<size_t>(j * nslack)], g.dlp = &slack_dlp[static_cast<size_t>(j * nslack)];
++        }
++      }
+       for (int k = 0; k < N; ++k) {
+         const Req &r = *active_[dec[static_cast<size_t>(k)]];
+         const int rk = rr[static_cast<size_t>(k)];
+@@ -744,6 +773,10 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
+           }
+         }
+       }
++      if (N == 1 && is_tree[0]) {
++        tops_id.assign(static_cast<size_t>(rows * kTops), -1), tops_lp.assign(static_cast<size_t>(rows * kTops), -100.0f);
++        for (int j = 0; j < rows; ++j) greqs[static_cast<size_t>(j)].ntop = kTops, greqs[static_cast<size_t>(j)].top_id = &tops_id[static_cast<size_t>(j * kTops)], greqs[static_cast<size_t>(j)].top_lp = &tops_lp[static_cast<size_t>(j * kTops)];
++      }
+       gpu_sampled = m_.sample_gpu(rows, greqs.data(), dev.data());
+     }
+   }
+@@ -768,6 +801,34 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
+     }
+     if (any_dlp) device_lps(lr, dev.data(), dlp);
+   }
++  if (gpu_sampled && !tops_id.empty()) m_.draft_tops(segs[0].slot, rr[0], kTops, tops_id.data(), tops_lp.data());
++  if (N == 1 && is_tree[0] && (gpu_sampled || !host)) m_.draft_picks(segs[0].slot, rr[0], segs[0].tokens, active_[dec[0]]->tree.data(), dev.data());
++  if (nslack > 0 && gpu_sampled && N == 1 && is_tree[0] && active_[dec[0]]->sampler && active_[dec[0]]->sampler->coupled()) {
++    struct Sum { double steps = 0, tok = 0, flip = 0, dlp = 0; };
++    static std::vector<Sum> sum(static_cast<size_t>(nslack) + 1);
++    const Req &r = *active_[dec[0]];
++    for (int g = 0; g <= nslack; ++g) {  // g = nslack: the exact walk
++      Sum &s = sum[static_cast<size_t>(g)];
++      s.steps += 1;
++      for (int j = 0; j >= 0;) {
++        const size_t at = static_cast<size_t>(j * nslack + g);
++        const int32_t tok = g < nslack ? slack_alt[at] : dev[static_cast<size_t>(j)];
++        s.tok += 1;
++        if (g < nslack) s.flip += tok != dev[static_cast<size_t>(j)], s.dlp += slack_dlp[at];
++        int c = -1;
++        for (int x = j + 1; x < rows && c < 0; ++x)
++          if (r.tree[static_cast<size_t>(x)] == j && segs[0].tokens[x] == tok) c = x;
++        j = c;
++      }
++    }
++    if (static_cast<int64_t>(sum[0].steps) % 200 == 0)
++      for (int g = 0; g <= nslack; ++g) {
++        const Sum &s = sum[static_cast<size_t>(g)];
++        std::fprintf(stderr, "accept slack %.3f%s: %.0f steps %.4f tok/step, %.3f %% of tokens differ from the exact draw, mean dlogp %+.5f\n", g < nslack ? static_cast<double>(slack_d[static_cast<size_t>(g)]) : 0.0, slack_live ? " LIVE" : "", s.steps, s.tok / s.steps, 100 * s.flip / s.tok, s.dlp / s.tok);
++      }
++    if (slack_live)
++      for (int j = 0; j < rows; ++j) dev[static_cast<size_t>(j)] = slack_alt[static_cast<size_t>(j)];
++  }
+   const auto t_cd = timers ? clock::now() : t_step;
+   const auto V = static_cast<size_t>(m_.vocab());
+   // every verify row of a sampled request is prepared at once (its kept set, as if the drafts before it were
+@@ -2871,6 +2932,10 @@ void BatchEngine::loop() {
+       r->cached = static_cast<size_t>(start);
+       r->pos = start;
+       r->prompt_len = r->prompt.size();
++      m_.draft_text(slot, r->prompt);
++      if (const char *pf = std::getenv("XEN_DUMP_PROMPT")) {  // the prompt's token ids, for offline draft studies
++        if (std::FILE *f = std::fopen(pf, "wb")) std::fwrite(r->prompt.data(), sizeof(r->prompt[0]), r->prompt.size(), f), std::fclose(f);
++      }
+       if (cfg_.lookup > 0 || cfg_.copy_lookup) {  // the lookup's history starts from the prompt (a resumed request's holds its output too)
+         r->lk_hist = r->prompt;
+         r->lk_idx.clear();
+diff --git a/src/kernels/CMakeLists.txt b/src/kernels/CMakeLists.txt
+index 10bc755..a817056 100644
+--- a/src/kernels/CMakeLists.txt
++++ b/src/kernels/CMakeLists.txt
+@@ -8,11 +8,11 @@
+ 
+ xenithium_kernel_family(gemm
+   SOURCES int8_gemm.cpp w4a16_gemm.cpp dense.cpp pf_dense.cpp mlp.cpp w4kn_rows.cpp lora.cpp
+-  XL      w4a16_rows.cpp onednn_pf.cpp
++  XL      w4a16_rows.cpp onednn_pf.cpp qat_rows.cpp strip4.cpp
+   REF     lora_ref.cpp)
+ xenithium_kernel_family(attention
+   SOURCES gqa.cpp gqa_sel.cpp qsa.cpp qsa_pf2.cpp kv_copy.cpp nemo_dsa_i4_s8.cpp
+-  XL      gqa_rows.cpp gqa_staged.cpp gqa_fa.cpp gqa_seg.cpp gqa_sdpa.cpp qsa_pf.cpp qsa_pf2_xl.cpp nemo_dsa_xmx.cpp
++  XL      gqa_rows.cpp gqa_staged.cpp gqa_fa.cpp gqa_seg.cpp gqa_sdpa.cpp muse_glob.cpp qsa_pf.cpp qsa_pf2_xl.cpp nemo_dsa_xmx.cpp
+   REF     qsa_ref.cpp)
+ xenithium_kernel_family(linear_attention
+   SOURCES gdn.cpp gdn_rows.cpp gdn_core8.cpp
+@@ -23,14 +23,16 @@ xenithium_kernel_family(moe
+   XL      moe_rows_gu.cpp moe_aff_rows.cpp
+   REF     moe_cpu.cpp)
+ xenithium_kernel_family(residual
+-  SOURCES rmsnorm.cpp hc.cpp hc_fused.cpp muse_pair_norm.cpp)
++  SOURCES rmsnorm.cpp hc.cpp hc_fused.cpp
++  XL      muse_pair_norm.cpp)  # runs between 256-GRF kernels: a change of GRF mode costs ~1.2 us each way
+ xenithium_kernel_family(embed
+   SOURCES embed_aff.cpp ple.cpp
+   REF     ple_ref.cpp)
+ xenithium_kernel_family(head
+   SOURCES head.cpp logprob.cpp)
+ xenithium_kernel_family(drafter
+-  SOURCES mtp.cpp dflash.cpp dspine.cpp)
++  SOURCES mtp.cpp dspine.cpp
++  XL      dflash.cpp)
+ xenithium_kernel_family(comm
+   SOURCES wire.cpp)
+ xenithium_kernel_family(encoder
+diff --git a/src/kernels/attention/gqa_fa.cpp b/src/kernels/attention/gqa_fa.cpp
+index c0e9680..6f6182e 100644
+--- a/src/kernels/attention/gqa_fa.cpp
++++ b/src/kernels/attention/gqa_fa.cpp
+@@ -107,6 +107,14 @@ struct FaDec {
+   const int32_t *tree_depths = nullptr;
+ };
+ thread_local FaDec g_fa_dec;
++// The matrix the step multiplies right after a windowed attention call: memory is nearly idle while that kernel computes, so its items first
++// request the matrix' weights into L2 (24 MB), every half strip from its start (qat_rows.cpp reads them in that order). Used once.
++struct FaPrefetch {
++  const uint8_t *w = nullptr;
++  int segs = 0, blocks = 0;  // half strips, 512 B blocks in all
++  size_t seg_bytes = 0;
++};
++thread_local FaPrefetch g_fa_pf;
+ struct FaTail {
+   int tail = 0, split = 1;
+   float *buf = nullptr;  // [tail][split][NI][8 x D o + 8 m + 8 l] fp32
+@@ -161,11 +169,23 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
+   float *tbuf = tp.buf;
+   const int32_t *sel_pages = SEL ? sets->pages : nullptr, *sel_counts = SEL ? sets->counts : nullptr;  // [block][kv head]..., as g below
+   constexpr int kPart = 8 * kD + 16;  // floats per item's partial: o [dc][row][16], m [8], l [8]
++  const FaPrefetch nx = FL ? g_fa_pf : FaPrefetch{};
++  g_fa_pf = {};
++  const int64_t pf_items = static_cast<int64_t>(whole + tail * split) * NI;
+   constexpr int kPfTiles = I4 ? 2 : 1;  // tiles prefetched ahead (int4 KV: a tile is half the bytes, its scales come along)
+   return q.parallel_for<GqaAttnFaK<KV, G, QB, LO, QK, D, FL, SEL, TRAINED, SKIP>>(
+       sycl::nd_range<1>(static_cast<size_t>(whole + tail * split) * NI, NI), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+         esimd::slm_init<kSlmQ>();
+         const int gg = static_cast<int>(it.get_group(0)), i = static_cast<int>(it.get_local_id(0));
++        if constexpr (FL) {
++          if (nx.w) {
++            constexpr auto kL2 = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>, esimd::cache_hint_L2<esimd::cache_hint::cached>};
++            const int me = gg * NI + i, b1 = static_cast<int>(static_cast<int64_t>(nx.blocks) * (me + 1) / pf_items);
++#pragma unroll 1
++            for (int b = static_cast<int>(static_cast<int64_t>(nx.blocks) * me / pf_items); b < b1; ++b)
++              esimd::prefetch<uint64_t, 64>(reinterpret_cast<const uint64_t *>(nx.w + static_cast<size_t>(b % nx.segs) * nx.seg_bytes + static_cast<size_t>(b / nx.segs) * 512), kL2);
++          }
++        }
+         const bool part = gg >= whole;  // a tail unit (uniform per work-group)
+         const int tu = part ? (gg - whole) / split : 0, sp = part ? (gg - whole) % split : 0;
+         const int g = part ? whole + tu : gg;
+@@ -941,6 +961,12 @@ sycl::event muse_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
+ }
+ }  // namespace
+ 
++void gqa_attn_fa_next(const uint8_t *w, int n, int k, int kb) {
++  const int segs = n / 16 * 2;
++  if (!w || kb <= 0) g_fa_pf = {};
++  else g_fa_pf = {w, segs, static_cast<int>(std::min<int64_t>(static_cast<int64_t>(kb) * 2, static_cast<int64_t>(n) * k / 1024)), static_cast<size_t>(k) * 4};
++}
++
+ sycl::event gqa_attn_fa_muse(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const gqa_bf16 *qb,
+                              gqa_bf16 *attn, bool windowed, const int32_t *tree_rec, const int32_t *seg_rec, int seg_m,
+                              const uint32_t *tree_ancm, const int32_t *tree_depths) {
+diff --git a/src/kernels/attention/muse_glob.cpp b/src/kernels/attention/muse_glob.cpp
+new file mode 100644
+index 0000000..5936364
+--- /dev/null
++++ b/src/kernels/attention/muse_glob.cpp
+@@ -0,0 +1,347 @@
++// Muse Glimmer global (NoPE) layers, decode / verify rows, int8 KV: one scan of the context shared by every row of the step.
++// New file for this checkout (not upstream).
++//
++// gqa_fa.cpp's muse body gives an item one q head x 8 rows and makes it load every K and V operand of the tile from SLM, and
++// a 17..32-row step runs two row blocks that each stage the whole context: ~12 ms per step at 100K tokens and 24 rows, bound by SLM traffic.
++// Here a work-group (32 items = one Xe core at 256 GRF) owns a contiguous range of the context for one kv head and all rows; an
++// item = one q head x half of the round's tokens (a round = 4 KV tiles, 256 tokens) x every row, so one K or V operand load serves all row
++// groups. Per round: K (s8 operands) and V (bf16 operands) staged once; int8 q.k; weights p = exp(s - ref) kept as bf16 in registers;
++// then P.V one 16-dim chunk at a time over the sums, which live in this core's L1 (all of them in registers would spill).
++// ref = the row's best score over the first tile and the last (every unit computes the same one), not the true maximum: p may exceed 1, and
++// a row whose sum passes 1e13 is rescaled. Units write (sums, ref, l); a second kernel merges them.
++// (An earlier version skipped 16-token blocks far below the maximum. On real 100K contexts almost every block is needed.)
++// q is quantised to int8 per (row, head) (s = amax / 127), as the KV itself; P is rounded to bf16 once.
++#include <sycl/ext/intel/esimd.hpp>
++
++#include <algorithm>
++#include <cstdlib>
++#include <mutex>
++#include <stdexcept>
++#include <vector>
++
++#include "xenithium/kernels/attention/muse_glob.hpp"
++
++namespace xenithium::kernels {
++namespace {
++namespace esimd = sycl::ext::intel::esimd;
++namespace xmx = esimd::xmx;
++using bf16 = sycl::ext::oneapi::bfloat16;
++
++constexpr int kD = 128, kG = 16, kNI = 32, kTiles = 4, kSubs = kTiles * 4;
++constexpr int kKOp = 512;                              // s8 operand: 32 dims x 16 tokens
++constexpr int kVOp = 512;                              // bf16 operand: 16 tokens x 16 dims
++constexpr int kKBytes = kSubs * 4 * kKOp;              // 32 KB
++constexpr int kVBase = kKBytes, kVBytes = kSubs * 8 * kVOp;  // 64 KB
++constexpr int kSBase = kVBase + kVBytes;                 // the blocks' K scales, then V scales (16 floats each)
++constexpr int kSlm = kSBase + 2 * kSubs * 64;
++constexpr int kHs = kSubs / 2;                         // blocks per item and round
++constexpr int kPart = 8 * kD + 16;                     // floats per (item, row group): o [dc][row][16], m [8], l [8]
++constexpr float kMul = 0.08838834764831845f;           // 1 / sqrt(128)
++
++template <int G, bool W>
++class MuseGlobK;
++class MuseGlobMergeK;
++
++inline esimd::simd<float, 8> row_max(esimd::simd<float, 128> v) SYCL_ESIMD_FUNCTION {
++  esimd::simd<float, 64> a = esimd::max(esimd::simd<float, 64>(v.select<64, 2>(0)), esimd::simd<float, 64>(v.select<64, 2>(1)));
++  esimd::simd<float, 32> b = esimd::max(esimd::simd<float, 32>(a.select<32, 2>(0)), esimd::simd<float, 32>(a.select<32, 2>(1)));
++  esimd::simd<float, 16> c = esimd::max(esimd::simd<float, 16>(b.select<16, 2>(0)), esimd::simd<float, 16>(b.select<16, 2>(1)));
++  return esimd::max(esimd::simd<float, 8>(c.select<8, 2>(0)), esimd::simd<float, 8>(c.select<8, 2>(1)));
++}
++inline esimd::simd<float, 8> row_sum(esimd::simd<float, 128> v) SYCL_ESIMD_FUNCTION {
++  esimd::simd<float, 64> a = v.select<64, 2>(0) + v.select<64, 2>(1);
++  esimd::simd<float, 32> b = a.select<32, 2>(0) + a.select<32, 2>(1);
++  esimd::simd<float, 16> c = b.select<16, 2>(0) + b.select<16, 2>(1);
++  return c.select<8, 2>(0) + c.select<8, 2>(1);
++}
++// one value per row, spread over its 16 lanes
++inline esimd::simd<float, 128> per_row(esimd::simd<float, 8> v) SYCL_ESIMD_FUNCTION { return v.replicate_vs_w_hs<8, 1, 16, 0>(0); }
++// one value per token, repeated for the 8 rows
++inline esimd::simd<float, 128> per_tok(esimd::simd<float, 16> v) SYCL_ESIMD_FUNCTION { return v.replicate_vs_w_hs<8, 0, 16, 1>(0); }
++
++struct Dev {
++  sycl::queue q;
++  float *buf = nullptr;
++};
++std::mutex g_mu;
++std::vector<Dev> g_devs;
++float *parts_of(sycl::queue &q) {
++  std::lock_guard<std::mutex> lk(g_mu);
++  for (auto &d : g_devs)
++    if (d.q == q) return d.buf;
++  Dev d{q, sycl::aligned_alloc_device<float>(4096, static_cast<size_t>(kMuseGlobUnitsMax) * 2 * kNI * 4 * kPart, q)};
++  if (!d.buf) throw std::runtime_error("muse_glob: no VRAM for the partials");
++  g_devs.push_back(d);
++  return d.buf;
++}
++}  // namespace
++
++namespace {
++template <int G, bool W>
++void scan(sycl::queue &q, const MuseGlobArgs &a, float *parts) {
++  const int m = a.rows, U = a.units;
++  const auto *kp = reinterpret_cast<const uint8_t *>(a.k), *vp = reinterpret_cast<const uint8_t *>(a.v);
++  const float *ksp = a.ks, *vsp = a.vs;
++  const int32_t *pages = a.pages, *pos_word = a.pos_word;
++  const uint32_t *ancm = a.ancm;
++  const int win = a.window, ring = a.ring;
++  const int32_t *depths = a.depths;
++  const bf16 *qb = a.q;
++  q.parallel_for<MuseGlobK<G, W>>(sycl::nd_range<1>(static_cast<size_t>(2) * U * kNI, kNI), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
++    esimd::slm_init<kSlm>();
++    constexpr auto kRD = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<64>};
++    constexpr auto kPF = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>};
++    constexpr auto kWB = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::write_back>, esimd::cache_hint_L2<esimd::cache_hint::write_back>, esimd::alignment<64>};
++    const int g = static_cast<int>(it.get_group(0)), i = static_cast<int>(it.get_local_id(0));
++    const int kvh = g & 1, unit = g >> 1;
++    const int h = i >> 1, th = i & 1;  // q head, half of the round's tiles
++    const int p0 = pos_word[0], ntok = p0 + m, nt = (ntok + 63) >> 6;
++    const int t0w = W && p0 >= win ? (p0 - win + 1) >> 6 : 0, ntw = nt - t0w;  // the tiles of the window (W), or all
++    const int tlo = t0w + static_cast<int>(static_cast<int64_t>(ntw) * unit / U), thi = t0w + static_cast<int>(static_cast<int64_t>(ntw) * (unit + 1) / U);
++    esimd::simd<int8_t, G * 1024> qa;  // [group][c8][row][32 dims]
++    esimd::simd<float, G * 8> sq;      // [group][row]: s_q / sqrt(128)
++    esimd::simd<int32_t, G * 8> wlo;   // W: a row reads tokens after wlo
++    esimd::simd<uint32_t, G * 8> an;   // the block slots a row reads (bit j = slot p0 + j)
++#pragma unroll 1
++    for (int r = 0; r < G * 8; ++r) {
++      const int row = r < m ? r : (r & ~7), gr = r >> 3;
++      const esimd::simd<float, kD> f = esimd::block_load<bf16, kD>(qb + (static_cast<size_t>(row) * 32 + kvh * kG + h) * kD);
++      const float amax = esimd::hmax<float>(esimd::abs(f));
++      const float inv = amax > 0.f ? 127.f / amax : 0.f;
++      esimd::simd<float, kD> x = esimd::rnde<float, kD>(f * inv);
++      x = esimd::max(esimd::min(x, 127.f), -127.f);
++      esimd::simd<int8_t, kD> qv = x;
++#pragma unroll
++      for (int c = 0; c < 4; ++c) qa.template select<32, 1>(gr * 1024 + c * 256 + (r & 7) * 32) = qv.select<32, 1>(c * 32);
++      sq[r] = amax * (kMul / 127.f);
++      if constexpr (W) wlo[r] = p0 + (depths ? depths[row] : row) - win;
++      an[r] = ancm ? ancm[row] : (row >= 31 ? 0xffffffffu : ((2u << row) - 1u));
++    }
++    esimd::simd<float, G * 8> ref(-1e30f), lr(0.f);
++    float *const pb = parts + (static_cast<size_t>(g) * kNI + i) * 4 * kPart;  // [group][dc][row][16] sums, then ref, l per group
++    bool begun = false;
++    const esimd::simd<int32_t, 16> tk(0, 1);
++    const int mysub = i >> 1, half = i & 1;
++    auto page_of = [&](int t) SYCL_ESIMD_FUNCTION {
++      const esimd::simd<int32_t, 1> pv = esimd::block_load<int32_t, 1>(pages + (W ? t % ring : t), kPF);
++      return static_cast<int>(pv[0]);
++    };
++    // the tokens of a block (first token tb) a row must not read: later than its own slot, or a draft it does not descend from
++    auto dead_of = [&](int gr, int tb) SYCL_ESIMD_FUNCTION {
++      esimd::simd<int32_t, 128> rel = esimd::simd<int32_t, 16>(tk + (tb - p0)).replicate_vs_w_hs<8, 0, 16, 1>(0);
++      esimd::simd<uint32_t, 128> bits = esimd::simd<uint32_t, 8>(an.template select<8, 1>(gr * 8)).replicate_vs_w_hs<8, 1, 16, 0>(0);
++      esimd::simd<int32_t, 128> rc = esimd::max(esimd::min(rel, 31), 0);
++      bits = (bits >> esimd::simd<uint32_t, 128>(rc)) & 1u;
++      bits.merge(esimd::simd<uint32_t, 128>(0u), rel > 31);
++      bits.merge(esimd::simd<uint32_t, 128>(1u), rel < 0);
++      if constexpr (W) {
++        const esimd::simd<int32_t, 128> tt = esimd::simd<int32_t, 16>(tk + tb).replicate_vs_w_hs<8, 0, 16, 1>(0);
++        const esimd::simd<int32_t, 128> wl = esimd::simd<int32_t, 8>(wlo.template select<8, 1>(gr * 8)).replicate_vs_w_hs<8, 1, 16, 0>(0);
++        bits.merge(esimd::simd<uint32_t, 128>(0u), tt <= wl);
++      }
++      return esimd::simd_mask<128>(bits == 0u);
++    };
++    // int8 q.k of block `sub` for every row group
++    auto scores = [&](int sub) SYCL_ESIMD_FUNCTION {
++      esimd::simd<int32_t, G * 128> cc(0);
++#pragma unroll
++      for (int c = 0; c < 4; ++c) {
++        const esimd::simd<int8_t, kKOp> b = esimd::slm_block_load<int8_t, kKOp>(static_cast<uint32_t>((sub * 4 + c) * kKOp));
++#pragma unroll
++        for (int gr = 0; gr < G; ++gr) {
++          esimd::simd<int32_t, 128> x = cc.template select<128, 1>(gr * 128);
++          x = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8, 128, kKOp, 256>(x, b, qa.template select<256, 1>(gr * 1024 + c * 256));
++          cc.template select<128, 1>(gr * 128) = x;
++        }
++      }
++      return cc;
++    };
++
++#pragma unroll 1
++    for (int rd = tlo - kTiles; rd < thi; rd += kTiles) {
++      const bool seed = rd < tlo;
++      const int ntl = seed ? 2 : (thi - rd < kTiles ? thi - rd : kTiles);  // seed: the first tile and the last
++      const int nsub = seed ? kSubs : ntl * 4;
++      auto tile = [&](int s) SYCL_ESIMD_FUNCTION { return seed ? ((s >> 2) & 1 ? nt - 1 : W ? (nt - 2 > t0w ? nt - 2 : t0w) : 0) : rd + (s >> 2); };
++      const bool open = !seed && (rd + ntl) * 64 <= p0 && (!W || p0 < win || rd * 64 > p0 + 31 - win);
++      const int nx = (seed ? tlo : rd + kTiles) + (mysub >> 2);
++      size_t nslot = 0;
++      if (nx < thi) nslot = (static_cast<size_t>(page_of(nx)) * 2 + kvh) * 64;
++      esimd::barrier();  // the previous round's readers are done
++      if (mysub < nsub) {
++        const size_t slot = (static_cast<size_t>(page_of(tile(mysub))) * 2 + kvh) * 64;
++        const int y = (mysub & 3) * 16;
++        esimd::simd<uint8_t, 1024> raw = esimd::load_2d<uint8_t, 64, 16>(kp + slot * kD, kD - 1, 63, kD - 1, half * 64, y, kPF);
++        esimd::simd<uint8_t, 1024> rav;
++        if (!seed) rav = esimd::load_2d<uint8_t, 64, 16>(vp + slot * kD, kD - 1, 63, kD - 1, half * 64, y, kPF);
++        const esimd::simd<float, 16> sc = esimd::block_load<float, 16>((half ? vsp : ksp) + slot + y, kRD);
++        esimd::slm_block_store<float, 16>(static_cast<uint32_t>(kSBase + (half * kSubs + mysub) * 64), sc);
++        auto r32 = raw.bit_cast_view<uint32_t, 16, 16>();
++#pragma unroll
++        for (int c2 = 0; c2 < 2; ++c2) {
++          esimd::simd<uint32_t, 128> kd = r32.select<16, 1, 8, 1>(0, c2 * 8), bd;
++#pragma unroll
++          for (int pp = 0; pp < 8; ++pp) bd.select<16, 1>(pp * 16) = kd.select<16, 8>(pp);
++          esimd::slm_block_store<uint32_t, 128>(static_cast<uint32_t>((mysub * 4 + half * 2 + c2) * kKOp), bd);
++        }
++        if (!seed) {
++          auto r2 = rav.bit_cast_view<int8_t, 16, 64>();
++#pragma unroll
++          for (int d4 = 0; d4 < 4; ++d4) {
++            const esimd::simd<int8_t, 256> sb = r2.select<16, 1, 16, 1>(0, d4 * 16);
++            esimd::simd<bf16, 256> b = esimd::simd<float, 256>(sb);
++            esimd::simd<bf16, 256> bv;
++#pragma unroll
++            for (int qq = 0; qq < 8; ++qq) {
++              bv.select<16, 2>(qq * 32) = b.select<16, 1>(2 * qq * 16);
++              bv.select<16, 2>(qq * 32 + 1) = b.select<16, 1>((2 * qq + 1) * 16);
++            }
++            esimd::slm_block_store<bf16, 256>(static_cast<uint32_t>(kVBase + (mysub * 8 + half * 4 + d4) * kVOp), bv);
++          }
++        }
++      }
++      if (nx < thi) {  // the next round's K and V, on their way while this one computes
++        const int y = (mysub & 3) * 16;
++        esimd::prefetch_2d<uint8_t, 64, 16>(kp + nslot * kD, kD - 1, 63, kD - 1, half * 64, y, kPF);
++        esimd::prefetch_2d<uint8_t, 64, 16>(vp + nslot * kD, kD - 1, 63, kD - 1, half * 64, y, kPF);
++        esimd::prefetch<float, 16>((half ? vsp : ksp) + nslot + y, kPF);
++      }
++      esimd::barrier();
++      if (seed) {
++#pragma unroll 1
++        for (int hs = 0; hs < kHs; ++hs) {
++          const int sub = hs;  // both items of a head see the whole seed, so both have the same reference
++          const esimd::simd<int32_t, G * 128> cc = scores(sub);
++          const esimd::simd<float, 128> ks = per_tok(esimd::slm_block_load<float, 16>(static_cast<uint32_t>(kSBase + sub * 64)));
++#pragma unroll
++          for (int gr = 0; gr < G; ++gr) {
++            esimd::simd<float, 128> s = esimd::simd<float, 128>(esimd::simd<int32_t, G * 128>(cc).template select<128, 1>(gr * 128)) * ks;
++            s.merge(esimd::simd<float, 128>(-1e30f), dead_of(gr, tile(sub) * 64 + (sub & 3) * 16));
++            ref.template select<8, 1>(gr * 8) = esimd::max(esimd::simd<float, 8>(ref.template select<8, 1>(gr * 8)), row_max(s));
++          }
++        }
++        ref *= sq;
++        continue;
++      }
++      constexpr int kB = G == 4 ? kHs / 2 : kHs;  // blocks whose weights are in registers at once (all 8 spill at 32 rows)
++#pragma unroll 1
++      for (int sb0 = th * kHs; sb0 < (th + 1) * kHs && sb0 < nsub; sb0 += kB) {
++      const int nh = nsub - sb0 < kB ? nsub - sb0 : kB;
++      esimd::simd<bf16, kB * G * 128> P;
++#pragma unroll 1
++      for (int hs = 0; hs < nh; ++hs) {
++        const int sub = sb0 + hs;
++        esimd::simd<int32_t, G * 128> cc = scores(sub);
++        const esimd::simd<float, 128> ks = per_tok(esimd::slm_block_load<float, 16>(static_cast<uint32_t>(kSBase + sub * 64)));
++        const esimd::simd<float, 128> vs = per_tok(esimd::slm_block_load<float, 16>(static_cast<uint32_t>(kSBase + (kSubs + sub) * 64)));
++#pragma unroll
++        for (int gr = 0; gr < G; ++gr) {
++          esimd::simd<float, 128> s = esimd::simd<float, 128>(cc.template select<128, 1>(gr * 128)) * ks;
++          s = s * per_row(sq.template select<8, 1>(gr * 8)) - per_row(ref.template select<8, 1>(gr * 8));
++          esimd::simd<float, 128> p = esimd::exp(esimd::simd<float, 128>(esimd::min(s, 80.f)));
++          if (open) {
++            lr.template select<8, 1>(gr * 8) += row_sum(p);
++            p *= vs;
++          } else {  // an unwritten slot's scales may be anything
++            const esimd::simd_mask<128> dead = dead_of(gr, (rd + (sub >> 2)) * 64 + (sub & 3) * 16);
++            p.merge(esimd::simd<float, 128>(0.f), dead);
++            lr.template select<8, 1>(gr * 8) += row_sum(p);
++            p *= vs;
++            p.merge(esimd::simd<float, 128>(0.f), dead);
++          }
++          P.template select<128, 1>((hs * G + gr) * 128) = esimd::simd<bf16, 128>(p);
++        }
++      }
++#pragma unroll 1
++      for (int dc = 0; dc < 8; ++dc) {
++        esimd::simd<float, G * 128> o(0.f);
++        if (begun)
++#pragma unroll
++          for (int gr = 0; gr < G; ++gr) o.template select<128, 1>(gr * 128) = esimd::block_load<float, 128>(pb + gr * kPart + dc * 128, kRD);
++#pragma unroll 1
++        for (int hs = 0; hs < nh; ++hs) {
++          const esimd::simd<bf16, 256> b = esimd::slm_block_load<bf16, 256>(static_cast<uint32_t>(kVBase + ((sb0 + hs) * 8 + dc) * kVOp));
++#pragma unroll
++          for (int gr = 0; gr < G; ++gr) {
++            esimd::simd<float, 128> o8 = o.template select<128, 1>(gr * 128);
++            o8 = xmx::dpas<8, 8, float, float, bf16, bf16>(o8, b, esimd::simd<bf16, 128>(P.template select<128, 1>((hs * G + gr) * 128)));
++            o.template select<128, 1>(gr * 128) = o8;
++          }
++        }
++#pragma unroll
++        for (int gr = 0; gr < G; ++gr) esimd::block_store<float, 128>(pb + gr * kPart + dc * 128, esimd::simd<float, 128>(o.template select<128, 1>(gr * 128)), kWB);
++      }
++      begun = true;
++      }
++      if ((lr > 1e13f).any()) {  // rows whose best score is far above the reference: move the reference up
++        esimd::simd<float, G * 8> f(1.f);
++        f.merge(1.f / lr, lr > 1e13f);
++        ref -= esimd::log(f);
++        lr *= f;
++#pragma unroll 1
++        for (int e = 0; e < G * 8; ++e) {
++          esimd::simd<float, 128> o8 = esimd::block_load<float, 128>(pb + (e >> 3) * kPart + (e & 7) * 128, kRD);
++          o8 *= per_row(f.template select<8, 1>((e >> 3) * 8));
++          esimd::block_store<float, 128>(pb + (e >> 3) * kPart + (e & 7) * 128, o8, kWB);
++        }
++      }
++    }
++#pragma unroll 1
++    for (int gr = 0; gr < G; ++gr) {
++      esimd::simd<float, 16> ml;  // an item without tokens leaves l = 0: the merge does not read its sums
++      ml.select<8, 1>(0) = ref.template select<8, 1>(gr * 8), ml.select<8, 1>(8) = lr.template select<8, 1>(gr * 8);
++      esimd::block_store<float, 16>(pb + gr * kPart + 1024, ml);
++    }
++  });
++}
++}  // namespace
++
++sycl::event muse_glob_attn(sycl::queue &q, const MuseGlobArgs &a) {
++  if (a.rows < 1 || a.rows > 32 || a.units < 1 || a.units > kMuseGlobUnitsMax) throw std::invalid_argument("muse_glob_attn: 1..32 rows, 1..16 units");
++  const int m = a.rows, U = a.units;
++  bf16 *out = a.out;
++  float *parts = parts_of(q);
++  switch ((m + 7) / 8) {
++    case 1: a.window ? scan<1, true>(q, a, parts) : scan<1, false>(q, a, parts); break;
++    case 2: a.window ? scan<2, true>(q, a, parts) : scan<2, false>(q, a, parts); break;
++    case 3: a.window ? scan<3, true>(q, a, parts) : scan<3, false>(q, a, parts); break;
++    default: a.window ? scan<4, true>(q, a, parts) : scan<4, false>(q, a, parts); break;
++  }
++  // one item per (kv head, q head, 8-row group, 16-dim chunk)
++  const int groups = (m + 7) / 8;
++  const size_t its = static_cast<size_t>(2) * kG * groups * 8;
++  return q.parallel_for<MuseGlobMergeK>(sycl::nd_range<1>(its, 32), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
++    const int id = static_cast<int>(it.get_global_id(0));
++    const int dc = id & 7, h = (id >> 3) & 15, kvh = (id >> 7) & 1, rgrp = id >> 8;
++    const int U2 = U * 2;  // both token halves of every unit
++    esimd::simd<float, kMuseGlobUnitsMax * 2 * 8> ms, ls;
++    esimd::simd<float, 8> M(-1e30f), L(0.f);
++    auto at = [&](int u) SYCL_ESIMD_FUNCTION { return parts + ((static_cast<size_t>((u >> 1) * 2 + kvh) * kNI + h * 2 + (u & 1)) * 4 + rgrp) * kPart; };
++#pragma unroll 1
++    for (int u = 0; u < U2; ++u) {
++      esimd::simd<float, 16> ml = esimd::block_load<float, 16>(at(u) + 1024);
++      ms.select<8, 1>(u * 8) = ml.select<8, 1>(0);
++      ls.select<8, 1>(u * 8) = ml.select<8, 1>(8);
++      M = esimd::max(M, esimd::simd<float, 8>(ml.select<8, 1>(0)));
++    }
++    esimd::simd<float, 128> ov(0.f);
++#pragma unroll 1
++    for (int u = 0; u < U2; ++u) {
++      const esimd::simd<float, 8> lu = ls.select<8, 1>(u * 8);
++      if ((lu == 0.f).all()) continue;  // nothing of this range counted
++      const esimd::simd<float, 8> e = esimd::exp(esimd::simd<float, 8>(ms.select<8, 1>(u * 8) - M));
++      L += lu * e;
++      ov += esimd::block_load<float, 128>(at(u) + dc * 128) * per_row(e);
++    }
++#pragma unroll 1
++    for (int r = 0; r < 8; ++r) {
++      const int row = rgrp * 8 + r;
++      if (row >= m) continue;
++      const float l = L[r];
++      const esimd::simd<bf16, 16> x = esimd::simd<float, 16>(ov.select<16, 1>(r * 16) * (1.f / l));
++      esimd::block_store<bf16, 16>(out + (static_cast<size_t>(row) * 32 + kvh * kG + h) * kD + dc * 16, x);
++    }
++  });
++}
++
++}  // namespace xenithium::kernels
+diff --git a/src/kernels/drafter/dflash.cpp b/src/kernels/drafter/dflash.cpp
+index cc035ea..b30d4b6 100644
+--- a/src/kernels/drafter/dflash.cpp
++++ b/src/kernels/drafter/dflash.cpp
+@@ -690,6 +690,56 @@ sycl::event df_topk(sycl::queue &q, const float *logits, int ld, int rows, int n
+   return topk_merge_lists<DfTopkMergeLists2>(q, rows, m1, pk, true, keys);
+ }
+ 
++class DfTopkChunksHost;
++class DfTopkRowsHost;
++sycl::event df_topk_host(sycl::queue &q, const float *logits, int ld, int rows, int n, void *scratch, uint64_t *keys) {
++  if (rows < 1 || rows > kStepRows16 || n < kDfTopKHost || ld < n) throw std::invalid_argument("df_topk_host: shape");
++  const int chunks = (n + kTopkChunk - 1) / kTopkChunk;
++  if (chunks * kDfTopK > kTopkItems * 8) throw std::invalid_argument("df_topk_host: too many columns");
++  auto *ck = static_cast<uint64_t *>(scratch);
++  // 1: per (row, chunk) the 16 best keys
++  q.parallel_for<DfTopkChunksHost>(sycl::nd_range<1>(static_cast<size_t>(rows) * chunks * kTopkItems, kTopkItems), [=](sycl::nd_item<1> it) {
++    const int g = static_cast<int>(it.get_group(0)), r = g / chunks, ch = g % chunks, lid = static_cast<int>(it.get_local_id(0));
++    uint64_t v[kTopkPer];
++#pragma unroll
++    for (int i = 0; i < kTopkPer; ++i) {
++      const int c = ch * kTopkChunk + i * kTopkItems + lid;
++      v[i] = c < n ? make_key(logits[static_cast<size_t>(r) * ld + c], static_cast<uint32_t>(c)) : 0ull;
++    }
++    for (int k = 0; k < kDfTopK; ++k) {
++      uint64_t mine = 0;
++#pragma unroll
++      for (int i = 0; i < kTopkPer; ++i) mine = v[i] > mine ? v[i] : mine;
++      const uint64_t best = sycl::reduce_over_group(it.get_group(), mine, sycl::maximum<uint64_t>());
++#pragma unroll
++      for (int i = 0; i < kTopkPer; ++i)
++        if (v[i] == best) v[i] = 0;  // keys are unique (the index part), zero never wins over a real key
++      if (lid == 0) ck[(static_cast<size_t>(r) * chunks + ch) * kDfTopK + k] = best;
++    }
++  });
++  // 2: per row the kDfTopKHost best of its chunks' keys
++  return q.parallel_for<DfTopkRowsHost>(sycl::nd_range<1>(static_cast<size_t>(rows) * kTopkItems, kTopkItems), [=](sycl::nd_item<1> it) {
++    const int r = static_cast<int>(it.get_group(0)), lid = static_cast<int>(it.get_local_id(0));
++    const int cand = chunks * kDfTopK;
++    uint64_t v[8];
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++      const int e = i * kTopkItems + lid;
++      v[i] = e < cand ? ck[static_cast<size_t>(r) * cand + e] : 0ull;
++    }
++    for (int k = 0; k < kDfTopKHost; ++k) {
++      uint64_t mine = 0;
++#pragma unroll
++      for (int i = 0; i < 8; ++i) mine = v[i] > mine ? v[i] : mine;
++      const uint64_t best = sycl::reduce_over_group(it.get_group(), mine, sycl::maximum<uint64_t>());
++#pragma unroll
++      for (int i = 0; i < 8; ++i)
++        if (v[i] == best) v[i] = 0;
++      if (lid == 0) keys[static_cast<size_t>(r) * kDfTopKHost + k] = best;
++    }
++  });
++}
++
+ void df_topk_ref(const float *row, int n, int col_base, uint64_t *keys) {
+   std::vector<uint64_t> v(static_cast<size_t>(n));
+   for (int i = 0; i < n; ++i) v[static_cast<size_t>(i)] = make_key(row[i], static_cast<uint32_t>(col_base + i));
+@@ -795,12 +845,14 @@ sycl::event df_tree_impl(sycl::queue &q, int segs, int seg_rows, const uint64_t
+   const float tscale = inv_temp;
+   const DraftNoiseRec *noise = tree_noise.rec;
+   const float noise_inv_t_max = tree_noise.inv_t_max;
++  const float ngain = tree_noise.gain, nsharp = tree_noise.sharp, ntop_p = tree_noise.top_p, noutside = tree_noise.outside;
+   return q.submit([&](sycl::handler &h) {
+     sycl::local_accessor<float, 1> part(sycl::range<1>(kItems), h);
+     sycl::local_accessor<float, 1> score(sycl::range<1>(kDfTopK), h);
+     sycl::local_accessor<int32_t, 1> ctok(sycl::range<1>(kN * kDfTopK), h);  // node i's candidates, best first
+     sycl::local_accessor<float, 1> clp(sycl::range<1>(kN * kDfTopK), h);
+     sycl::local_accessor<float, 1> clp1(sycl::range<1>(kN * kDfTopK), h);  // the cut's lp (temperature 1)
++    sycl::local_accessor<float, 1> score2(sycl::range<1>(kDfTopK), h);
+     sycl::local_accessor<float, 1> score1(sycl::range<1>(kDfTopK), h);
+     sycl::local_accessor<int32_t, 1> ntok(sycl::range<1>(kN), h), npar(sycl::range<1>(kN), h), ndep(sycl::range<1>(kN), h), nnext(sycl::range<1>(kN), h);
+     sycl::local_accessor<float, 1> nw(sycl::range<1>(kN), h), nw1(sycl::range<1>(kN), h);
+@@ -841,12 +893,30 @@ sycl::event df_tree_impl(sycl::queue &q, int segs, int seg_rows, const uint64_t
+             const float raw = val_of(kl) + t;
+ 
+             const float val = use_nz
+-                ? (raw * nz.inv_t + util::gumbel(nz.key, nz.pos + static_cast<uint64_t>(ndep[node]), tok_of(kl)))
++                ? (raw * nz.inv_t + ngain * util::gumbel(nz.key, nz.pos + static_cast<uint64_t>(ndep[node]), tok_of(kl)))
+                 : raw;
+             score1[lid] = val;
+-            score[lid] = use_nz ? val : (val * tscale);  // exact DICE score when use_nz; otherwise apply tree temperature
++            score2[lid] = raw * nz.inv_t;  // the drafter's own distribution (the nucleus estimate below)
++            score[lid] = use_nz ? val * nsharp : (val * tscale);  // exact DICE score when use_nz; otherwise apply tree temperature
+           }
+           sycl::group_barrier(it.get_group());
++          if (use_nz && noutside > 0.0f) {
++            float ahead = 0.f;
++            if (lid < kDfTopK) {
++              float m0 = score2[0];
++              for (int i = 1; i < kDfTopK; ++i) m0 = sycl::fmax(m0, score2[i]);
++              float z = 0.f;
++              for (int i = 0; i < kDfTopK; ++i) {
++                const float e = sycl::exp(score2[i] - m0);
++                z += e;
++                if (score2[i] > score2[lid]) ahead += e;
++              }
++              ahead /= z;
++            }
++            sycl::group_barrier(it.get_group());
++            if (lid < kDfTopK && ahead > ntop_p) score[lid] -= noutside;
++            sycl::group_barrier(it.get_group());
++          }
+           if (lid < kDfTopK) {
+             float mx = score[0];
+             for (int i = 1; i < kDfTopK; ++i) mx = sycl::fmax(mx, score[i]);
+@@ -945,10 +1015,10 @@ void df_tree_ref_impl(int seg_rows, const uint64_t *keys, const float *hp, int r
+       const float raw = static_cast<float>(df_key_value(key)) + tot;
+ 
+       const float val = use_nz
+-          ? (raw * nz.inv_t + util::gumbel(nz.key, nz.pos + static_cast<uint64_t>(ndep[node]), t))
++          ? (raw * nz.inv_t + tree_noise.gain * util::gumbel(nz.key, nz.pos + static_cast<uint64_t>(ndep[node]), t))
+           : raw;
+       sc1[b] = val;
+-      sc[b] = use_nz ? val : (val * inv_temp);
++      sc[b] = use_nz ? val * tree_noise.sharp : (val * inv_temp);
+     }
+     float mx1 = sc1[0];
+     for (int i = 1; i < kDfTopK; ++i) mx1 = std::fmax(mx1, sc1[i]);
+diff --git a/src/kernels/gemm/onednn_pf.cpp b/src/kernels/gemm/onednn_pf.cpp
+index f996f14..6f23e1c 100644
+--- a/src/kernels/gemm/onednn_pf.cpp
++++ b/src/kernels/gemm/onednn_pf.cpp
+@@ -24,6 +24,7 @@
+ #include <unordered_map>
+ 
+ #include "xenithium/kernels/gemm/onednn_pf.hpp"
++#include "xenithium/kernels/gemm/qat_rows.hpp"
+ 
+ namespace xenithium::kernels {
+ 
+@@ -597,6 +598,7 @@ sycl::event onednn_qat_g256_quant_rowsum(sycl::queue &q, const bf16 *a, int m, i
+     t0 = std::chrono::steady_clock::now();
+   }
+   constexpr int kWg = 64;
++  const bool dec = qat_rows_use(m);
+   auto ev = q.parallel_for<OneDnnQatQuantRs>(sycl::nd_range<1>(static_cast<size_t>(m) * ng * kWg, kWg), [=](sycl::nd_item<1> it) {
+     const size_t grp = it.get_group(0);
+     const int lid = static_cast<int>(it.get_local_id(0));
+@@ -617,8 +619,8 @@ sycl::event onednn_qat_g256_quant_rowsum(sycl::queue &q, const bf16 *a, int m, i
+     const float rsum = sycl::reduce_over_group(it.get_group(), lsum, sycl::plus<float>());
+     const float s = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+     const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+-    if (lid == 0) {
+-      sa[grp] = s;
++    if (lid == 0) sa[grp] = s;
++    if (lid == 0 && !dec) {
+       const size_t row_off = static_cast<size_t>(r) * ng_pad;
+       rs_bf16[row_off + g] = static_cast<bf16>(rsum);
+       if (g == 0) {
+@@ -626,12 +628,19 @@ sycl::event onednn_qat_g256_quant_rowsum(sycl::queue &q, const bf16 *a, int m, i
+       }
+     }
+     int8_t *dst = aq + static_cast<size_t>(r) * k + static_cast<size_t>(g) * 256 + lid * 4;
++    int isum = 0;
+ #pragma unroll
+     for (int i = 0; i < 4; ++i) {
+       float qv = sycl::rint(v[i] * inv);
+       if (qv > 127.0f) qv = 127.0f;
+       if (qv < -127.0f) qv = -127.0f;
+-      dst[i] = static_cast<int8_t>(static_cast<int>(qv));
++      const int qi = static_cast<int>(qv);
++      isum += qi;
++      dst[dec ? qat_rows_perm(lid * 4 + i) - lid * 4 : i] = static_cast<int8_t>(qi);
++    }
++    if (dec) {  // the exact sum of the quantised activations (qat_rows.hpp)
++      const int tot = sycl::reduce_over_group(it.get_group(), isum, sycl::plus<int>());
++      if (lid == 0) reinterpret_cast<float *>(rs_bf16)[grp] = s * static_cast<float>(tot);
+     }
+   });
+   if (p.on) {
+@@ -646,6 +655,25 @@ sycl::event onednn_qat_g256_quant_rowsum(sycl::queue &q, const bf16 *a, int m, i
+ sycl::event onednn_qat_g256_gemm(sycl::queue &q, int m, int n, int k, const int8_t *aq, const float *sa, const bf16 *rs_bf16,
+                                  const uint8_t *w_ba_s4, const sycl::half *s256, const bf16 *corr_bf16, float *out, int ldc) {
+   if (n % 16 || k % 256) throw std::invalid_argument("onednn_qat_g256_gemm: n % 16, k % 256");
++  if (const sycl::half *so = qat_rows_so(w_ba_s4)) {  // stored in the strip layout
++    if (qat_rows_use(m)) return qat_rows_gemm(q, m, n, k, aq, sa, reinterpret_cast<const float *>(rs_bf16), w_ba_s4, so, out, ldc);
++    static std::map<std::pair<sycl::queue *, size_t>, uint8_t *> scratch;  // one oneDNN-layout matrix per size (in-order queue: reused by the next call)
++    static std::mutex smu;
++    std::lock_guard<std::mutex> lk(smu);
++    const size_t bytes = static_cast<size_t>(n) * (k / 2);
++    uint8_t *&t = scratch[{&q, 0}];
++    static std::map<sycl::queue *, size_t> cap;
++    if (cap[&q] < bytes) {
++      if (t) q.wait(), sycl::free(t, q);
++      t = sycl::aligned_alloc_device<uint8_t>(4096, bytes, q);
++      if (!t) throw std::runtime_error("onednn_qat_g256_gemm: no VRAM for the layout scratch");
++      cap[&q] = bytes;
++    }
++    qat_rows_unpack(q, n, k, w_ba_s4, t);
++    w_ba_s4 = t;
++  } else if (qat_rows_use(m)) {
++    throw std::logic_error("onednn_qat_g256_gemm: matrix not adopted by qat_rows (set XEN_QAT_ROWS=0)");
++  }
+   const int ng = k / 256;
+   const int ng_pad = qat_ng_pad(k);
+   QatPfProf &p = qat_prof();
+diff --git a/src/kernels/gemm/qat_rows.cpp b/src/kernels/gemm/qat_rows.cpp
+new file mode 100644
+index 0000000..f0a5aaa
+--- /dev/null
++++ b/src/kernels/gemm/qat_rows.cpp
+@@ -0,0 +1,372 @@
++// Muse QAT g256 GEMM for 1..32 rows in one pass (see qat_rows.hpp). New file for this checkout (not upstream).
++//
++// The decode step is bound by reading 13 GB of 4-bit weights. oneDNN's matmul plus the second (offset) matmul reach ~75 % of the
++// card's read bandwidth; here one item owns 16 output columns and streams their weights once, prefetching ahead, and applies
++// the group's scale and offset as it goes. The strip layout is what a transposed 2D load of 8 dwords x 16 columns of oneDNN's layout
++// returns, stored contiguously (the 2D loads themselves cost 15 % of the bandwidth). A dword's low nibbles are the even k, its high
++// nibbles the odd k, so the activations are stored even-first per 64 and no nibble has to move.
++#include <sycl/ext/intel/esimd.hpp>
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <map>
++#include <mutex>
++#include <stdexcept>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#include "xenithium/kernels/gemm/qat_rows.hpp"
++
++namespace xenithium::kernels {
++namespace {
++namespace esimd = sycl::ext::intel::esimd;
++namespace xmx = esimd::xmx;
++template <int RB, bool B16>
++class QatRowsK;
++class QatRowsPackK;
++class QatRowsSoK;
++class QatRowsUnpackK;
++constexpr auto kA = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<64>};
++constexpr auto kC = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>};
++
++template <int RB, bool B16 = false>
++sycl::event body(sycl::queue &q, int m, int n, int k, const int8_t *aq, const float *sa, const float *rsq, const uint8_t *w, const sycl::half *so,
++                 float *out, int ldc, int ahead, const uint8_t *nw, int nblk, int nstrips, int nk) {
++  const int ng = k / 256;
++  return q.parallel_for<QatRowsK<RB, B16>>(sycl::nd_range<1>(static_cast<size_t>(n / 16), 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
++    const int strip = static_cast<int>(it.get_global_id(0));
++    const uint8_t *wp = w + static_cast<size_t>(strip) * 8 * k;
++    const sycl::half *sp = so + static_cast<size_t>(strip) * ng * 32;
++    const int n64 = k / 64;  // 512 B of weights each
++    auto pf = [&](int j) SYCL_ESIMD_FUNCTION { esimd::prefetch<uint64_t, 64>(reinterpret_cast<const uint64_t *>(wp + j * 512), kA); };
++#pragma unroll 1
++    for (int j = 0; j < ahead && j < n64; ++j) pf(j);
++    esimd::prefetch<uint32_t, 32>(reinterpret_cast<const uint32_t *>(sp), kC);
++    esimd::simd<float, RB * 128> acc(0.f);
++    const esimd::simd<uint32_t, RB * 8> goff(0, static_cast<uint32_t>(ng) * 4);
++#pragma unroll 1
++    for (int g = 0; g < ng; ++g) {
++      if ((g & 1) == 0 && g + 2 < ng) esimd::prefetch<uint32_t, 32>(reinterpret_cast<const uint32_t *>(sp + (g + 2) * 32), kC);
++      esimd::simd<int32_t, RB * 128> ia(0);
++#pragma unroll
++      for (int c = 0; c < 4; ++c) {
++        const int j = g * 4 + c;
++        if (j + ahead < n64) pf(j + ahead);
++        esimd::simd<uint64_t, 64> rw = esimd::block_load<uint64_t, 64>(reinterpret_cast<const uint64_t *>(wp + j * 512), kA);
++        esimd::simd<uint32_t, 128> raw = rw.bit_cast_view<uint32_t>();
++        esimd::simd<uint32_t, 128> hi = (raw >> 4) & 0x0f0f0f0fu;
++        raw &= 0x0f0f0f0fu;
++        const esimd::simd<int8_t, RB * 256> a0 = esimd::load_2d<int8_t, 32, RB * 8>(aq, k - 1, m - 1, k - 1, g * 256 + c * 64, 0, kC);
++        const esimd::simd<int8_t, RB * 256> a1 = esimd::load_2d<int8_t, 32, RB * 8>(aq, k - 1, m - 1, k - 1, g * 256 + c * 64 + 32, 0, kC);
++        const esimd::simd<uint8_t, 512> b0 = raw.bit_cast_view<uint8_t>(), b1 = hi.bit_cast_view<uint8_t>();
++#pragma unroll
++        for (int rb = 0; rb < RB; ++rb) {
++          esimd::simd<int32_t, 128> x = ia.template select<128, 1>(rb * 128);
++          x = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, int8_t>(x, b0, esimd::simd<int8_t, 256>(esimd::simd<int8_t, RB * 256>(a0).template select<256, 1>(rb * 256)));
++          x = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, int8_t>(x, b1, esimd::simd<int8_t, 256>(esimd::simd<int8_t, RB * 256>(a1).template select<256, 1>(rb * 256)));
++          ia.template select<128, 1>(rb * 128) = x;
++        }
++      }
++      esimd::simd<float, RB * 8> sag = esimd::gather<float, RB * 8>(sa + g, goff, kC), rsg = esimd::gather<float, RB * 8>(rsq + g, goff, kC);
++      esimd::simd<sycl::half, 32> soh = esimd::block_load<sycl::half, 32>(sp + g * 32, kA);
++      const esimd::simd<float, 16> sc = esimd::simd<sycl::half, 16>(soh.select<16, 1>(0));
++      esimd::simd<float, 16> of = esimd::simd<sycl::half, 16>(soh.select<16, 1>(16));
++      of *= sc;
++#pragma unroll
++      for (int r = 0; r < RB * 8; ++r) {
++        esimd::simd<float, 16> f = ia.template select<16, 1>(r * 16);
++        f *= static_cast<float>(sag[r]);
++        acc.template select<16, 1>(r * 16) += f * sc + of * static_cast<float>(rsg[r]);
++      }
++    }
++#pragma unroll
++    for (int r = 0; r < RB * 8; ++r)
++      if (r < m) {
++        if constexpr (B16) {  // the reader rounds to bf16 first (swiglu): the same rounding here, half the traffic
++          esimd::simd<float, 16> f = acc.template select<16, 1>(r * 16);
++          esimd::simd<uint32_t, 16> u = f.template bit_cast_view<uint32_t>();
++          u += 0x7fffu + ((u >> 16) & 1u);
++          esimd::simd<uint16_t, 16> o = u.template bit_cast_view<uint16_t>().template select<16, 2>(1);
++          esimd::block_store<uint16_t, 16>(reinterpret_cast<uint16_t *>(out) + static_cast<size_t>(r) * ldc + strip * 16, o);
++        } else {
++          esimd::block_store<float, 16>(out + static_cast<size_t>(r) * ldc + strip * 16, esimd::simd<float, 16>(acc.template select<16, 1>(r * 16)));
++        }
++      }
++    if (nw) {  // the next matrix: the first nblk 512 B blocks of its first nstrips strips, spread over this kernel's items
++      constexpr auto kL2 = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::uncached>, esimd::cache_hint_L2<esimd::cache_hint::cached>};
++      const int64_t tot = static_cast<int64_t>(nstrips) * nblk, items = n / 16;
++      const int c1 = static_cast<int>(tot * (strip + 1) / items);
++#pragma unroll 1
++      for (int c = static_cast<int>(tot * strip / items); c < c1; ++c)
++        esimd::prefetch<uint64_t, 64>(reinterpret_cast<const uint64_t *>(nw + static_cast<size_t>(c % nstrips) * 8 * nk + static_cast<size_t>(c / nstrips) * 512), kL2);
++    }
++  });
++}
++template <int RB>
++class QatRowsSplitK;
++// Matrices with few strips (o, down: 416) leave most of the 1,024 hardware threads without a stream to read. Here every strip is read as two halves
++// by two items, which leave their partial sums in out and out2; the next kernel (post-norm) adds the two as it loads them.
++template <int RB>
++sycl::event body_split(sycl::queue &q, int m, int n, int k, const int8_t *aq, const float *sa, const float *rsq, const uint8_t *w, const sycl::half *so,
++                 float *out, int ldc, int ahead, float *out2) {
++  const int ng = k / 256;
++  return q.parallel_for<QatRowsSplitK<RB>>(sycl::nd_range<1>(static_cast<size_t>(n / 16) * 2, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
++    const int id = static_cast<int>(it.get_global_id(0)), half = id & 1, strip = id >> 1;
++    const int g0 = half * (ng / 2), g1 = half ? ng : ng / 2;
++    const uint8_t *wp = w + static_cast<size_t>(strip) * 8 * k;
++    const sycl::half *sp = so + static_cast<size_t>(strip) * ng * 32;
++    const int n64 = g1 * 4;  // 512 B of weights each
++    auto pf = [&](int j) SYCL_ESIMD_FUNCTION { esimd::prefetch<uint64_t, 64>(reinterpret_cast<const uint64_t *>(wp + j * 512), kA); };
++#pragma unroll 1
++    for (int j = g0 * 4; j < g0 * 4 + ahead && j < n64; ++j) pf(j);
++    esimd::prefetch<uint32_t, 32>(reinterpret_cast<const uint32_t *>(sp + g0 * 32), kC);
++    esimd::simd<float, RB * 128> acc(0.f);
++    const esimd::simd<uint32_t, RB * 8> goff(0, static_cast<uint32_t>(ng) * 4);
++#pragma unroll 1
++    for (int g = g0; g < g1; ++g) {
++      if ((g & 1) == 0 && g + 2 < g1) esimd::prefetch<uint32_t, 32>(reinterpret_cast<const uint32_t *>(sp + (g + 2) * 32), kC);
++      esimd::simd<int32_t, RB * 128> ia(0);
++#pragma unroll
++      for (int c = 0; c < 4; ++c) {
++        const int j = g * 4 + c;
++        if (j + ahead < n64) pf(j + ahead);
++        esimd::simd<uint64_t, 64> rw = esimd::block_load<uint64_t, 64>(reinterpret_cast<const uint64_t *>(wp + j * 512), kA);
++        esimd::simd<uint32_t, 128> raw = rw.bit_cast_view<uint32_t>();
++        esimd::simd<uint32_t, 128> hi = (raw >> 4) & 0x0f0f0f0fu;
++        raw &= 0x0f0f0f0fu;
++        const esimd::simd<int8_t, RB * 256> a0 = esimd::load_2d<int8_t, 32, RB * 8>(aq, k - 1, m - 1, k - 1, g * 256 + c * 64, 0, kC);
++        const esimd::simd<int8_t, RB * 256> a1 = esimd::load_2d<int8_t, 32, RB * 8>(aq, k - 1, m - 1, k - 1, g * 256 + c * 64 + 32, 0, kC);
++        const esimd::simd<uint8_t, 512> b0 = raw.bit_cast_view<uint8_t>(), b1 = hi.bit_cast_view<uint8_t>();
++#pragma unroll
++        for (int rb = 0; rb < RB; ++rb) {
++          esimd::simd<int32_t, 128> x = ia.template select<128, 1>(rb * 128);
++          x = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, int8_t>(x, b0, esimd::simd<int8_t, 256>(esimd::simd<int8_t, RB * 256>(a0).template select<256, 1>(rb * 256)));
++          x = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, int8_t>(x, b1, esimd::simd<int8_t, 256>(esimd::simd<int8_t, RB * 256>(a1).template select<256, 1>(rb * 256)));
++          ia.template select<128, 1>(rb * 128) = x;
++        }
++      }
++      esimd::simd<float, RB * 8> sag = esimd::gather<float, RB * 8>(sa + g, goff, kC), rsg = esimd::gather<float, RB * 8>(rsq + g, goff, kC);
++      esimd::simd<sycl::half, 32> soh = esimd::block_load<sycl::half, 32>(sp + g * 32, kA);
++      const esimd::simd<float, 16> sc = esimd::simd<sycl::half, 16>(soh.select<16, 1>(0));
++      esimd::simd<float, 16> of = esimd::simd<sycl::half, 16>(soh.select<16, 1>(16));
++      of *= sc;
++#pragma unroll
++      for (int r = 0; r < RB * 8; ++r) {
++        esimd::simd<float, 16> f = ia.template select<16, 1>(r * 16);
++        f *= static_cast<float>(sag[r]);
++        acc.template select<16, 1>(r * 16) += f * sc + of * static_cast<float>(rsg[r]);
++      }
++    }
++    float *dst = half ? out2 : out;
++#pragma unroll
++    for (int r = 0; r < RB * 8; ++r)
++      if (r < m) esimd::block_store<float, 16>(dst + static_cast<size_t>(r) * ldc + strip * 16, esimd::simd<float, 16>(acc.template select<16, 1>(r * 16)));
++  });
++}
++struct Next {
++  const uint8_t *w = nullptr;
++  int n = 0, k = 0;
++};
++thread_local Next g_next;
++thread_local float *g_split_to = nullptr, *g_second = nullptr;
++thread_local bool g_b16_ok = false, g_b16 = false;
++std::mutex g_so_mu;
++std::unordered_map<const void *, const sycl::half *> g_so;
++}  // namespace
++
++void qat_rows_split_to(float *out2) { g_split_to = out2; }
++const float *qat_rows_second() {
++  const float *p = g_second;
++  g_second = nullptr;
++  return p;
++}
++
++void qat_rows_allow_bf16() { g_b16_ok = true; }
++bool qat_rows_bf16() {
++  const bool b = g_b16;
++  g_b16 = g_b16_ok = false;
++  return b;
++}
++
++void qat_rows_next(const uint8_t *w, int n, int k) { g_next = {w, n, k}; }
++
++const sycl::half *qat_rows_so(const uint8_t *w) {
++  std::lock_guard<std::mutex> lk(g_so_mu);
++  const auto it = g_so.find(w);
++  return it == g_so.end() ? nullptr : it->second;
++}
++
++void qat_rows_adopt(sycl::queue &q, int n, int k, uint8_t *w, const sycl::half *s, const sycl::half *o) {
++  if (n % 16 || k % 256) throw std::invalid_argument("qat_rows_adopt: n % 16, k % 256");
++  const int ng = k / 256, strips = n / 16, pitch = k / 2;
++  const size_t bytes = static_cast<size_t>(n) * pitch;
++  uint8_t *tmp = sycl::aligned_alloc_device<uint8_t>(4096, bytes, q);
++  sycl::half *so = sycl::aligned_alloc_device<sycl::half>(4096, static_cast<size_t>(strips) * ng * 32, q);
++  if (!tmp || !so) throw std::runtime_error("qat_rows_adopt: no VRAM");
++  q.parallel_for<QatRowsPackK>(sycl::range<2>(strips, k / 64), [=](sycl::id<2> id) SYCL_ESIMD_KERNEL {
++    const size_t t = id[0], j = id[1];
++    esimd::simd<uint32_t, 128> raw = esimd::load_2d<uint32_t, 8, 16, 1, true, false>(reinterpret_cast<const uint32_t *>(w + t * 16 * pitch), pitch - 1, 15, pitch - 1, static_cast<unsigned>(j) * 8, 0);
++    raw ^= 0x88888888u;  // s4 -> code 0..15
++    esimd::block_store<uint32_t, 128>(reinterpret_cast<uint32_t *>(tmp + t * 8 * k + j * 512), raw);
++  });
++  q.memcpy(w, tmp, bytes);
++  q.parallel_for<QatRowsSoK>(sycl::range<2>(static_cast<size_t>(strips) * ng, 16), [=](sycl::id<2> id) {
++    const size_t t = id[0] / ng, g = id[0] % ng, l = id[1];
++    so[id[0] * 32 + l] = s[g * n + t * 16 + l], so[id[0] * 32 + 16 + l] = o[g * n + t * 16 + l];
++  });
++  q.wait();
++  sycl::free(tmp, q);
++  std::lock_guard<std::mutex> lk(g_so_mu);
++  g_so[w] = so;  // lives as long as the weights (the process)
++}
++
++sycl::event qat_rows_unpack(sycl::queue &q, int n, int k, const uint8_t *w, uint8_t *dst) {
++  const int strips = n / 16, pitch = k / 2;
++  return q.parallel_for<QatRowsUnpackK>(sycl::range<2>(strips, k / 128), [=](sycl::id<2> id) SYCL_ESIMD_KERNEL {
++    const size_t t = id[0], j = id[1];
++    esimd::simd<uint32_t, 256> out;  // [16 columns][16 dwords]
++#pragma unroll
++    for (int e = 0; e < 2; ++e) {
++      esimd::simd<uint64_t, 64> rw = esimd::block_load<uint64_t, 64>(reinterpret_cast<const uint64_t *>(w + t * 8 * k + (j * 2 + e) * 512), kA);
++      esimd::simd<uint32_t, 128> raw = rw.bit_cast_view<uint32_t>();
++      raw ^= 0x88888888u;
++#pragma unroll
++      for (int c = 0; c < 8; ++c) out.select<16, 16>(e * 8 + c) = raw.select<16, 1>(c * 16);
++    }
++    esimd::store_2d<uint32_t, 16, 8>(reinterpret_cast<uint32_t *>(dst + t * 16 * pitch), pitch - 1, 15, pitch - 1, static_cast<unsigned>(j) * 16, 0, esimd::simd<uint32_t, 128>(out.select<128, 1>(0)));
++    esimd::store_2d<uint32_t, 16, 8>(reinterpret_cast<uint32_t *>(dst + t * 16 * pitch), pitch - 1, 15, pitch - 1, static_cast<unsigned>(j) * 16, 8, esimd::simd<uint32_t, 128>(out.select<128, 1>(128)));
++  });
++}
++
++sycl::event qat_rows_gemm(sycl::queue &q, int m, int n, int k, const int8_t *aq, const float *sa, const float *rsq, const uint8_t *w, const sycl::half *so,
++                          float *out, int ldc) {
++  if (m < 1 || m > kQatRowsMax || n % 16 || k % 256) throw std::invalid_argument("qat_rows_gemm: 1..32 rows, n % 16, k % 256");
++  static const int ahead = [] { const char *e = std::getenv("XEN_QAT_ROWS_AHEAD"); return e ? std::atoi(e) : 2; }();  // 512 B blocks of weights prefetched ahead
++  static const int warm_kb = [] { const char *e = std::getenv("XEN_QAT_ROWS_WARM_KB"); return e ? std::atoi(e) : 0; }();  // L2 prefetch of the next matrix
++  float *to = g_split_to;
++  static const bool b16_on = [] { const char *e = std::getenv("XEN_QAT_ROWS_BF16"); return !e || !*e || std::atoi(e) != 0; }();
++  const bool b16 = g_b16_ok && b16_on && !to;
++  g_b16_ok = false, g_b16 = b16;
++  g_split_to = nullptr, g_second = nullptr;
++  const Next nx = g_next;
++  g_next = {};
++  const uint8_t *nw = nullptr;
++  int nblk = 0, nstrips = 1;
++  if (nx.w && nx.n >= 16 && warm_kb > 0) {
++    nstrips = std::min(nx.n / 16, 1024);  // the items that start together (256 GRF: 1,024 threads)
++    nblk = std::min(warm_kb * 2 / nstrips, nx.k / 64);
++    if (nblk > 0) nw = nx.w;
++  }
++  static const bool split = [] { const char *e = std::getenv("XEN_QAT_ROWS_SPLIT"); return !e || !*e || std::atoi(e) != 0; }();
++  auto run = [&]() -> sycl::event {
++  if (to && split && n / 16 <= 512 && !nw) {
++    g_second = to;
++    switch ((m + 7) / 8) {
++      case 1: return body_split<1>(q, m, n, k, aq, sa, rsq, w, so, out, ldc, ahead, to);
++      case 2: return body_split<2>(q, m, n, k, aq, sa, rsq, w, so, out, ldc, ahead, to);
++      case 3: return body_split<3>(q, m, n, k, aq, sa, rsq, w, so, out, ldc, ahead, to);
++      default: return body_split<4>(q, m, n, k, aq, sa, rsq, w, so, out, ldc, ahead, to);
++    }
++  }
++  if (b16) switch ((m + 7) / 8) {
++    case 1: return body<1, true>(q, m, n, k, aq, sa, rsq, w, so, out, ldc, ahead, nw, nblk, nstrips, nx.k);
++    case 2: return body<2, true>(q, m, n, k, aq, sa, rsq, w, so, out, ldc, ahead, nw, nblk, nstrips, nx.k);
++    case 3: return body<3, true>(q, m, n, k, aq, sa, rsq, w, so, out, ldc, ahead, nw, nblk, nstrips, nx.k);
++    default: return body<4, true>(q, m, n, k, aq, sa, rsq, w, so, out, ldc, ahead, nw, nblk, nstrips, nx.k);
++  }
++  switch ((m + 7) / 8) {
++    case 1: return body<1>(q, m, n, k, aq, sa, rsq, w, so, out, ldc, ahead, nw, nblk, nstrips, nx.k);
++    case 2: return body<2>(q, m, n, k, aq, sa, rsq, w, so, out, ldc, ahead, nw, nblk, nstrips, nx.k);
++    case 3: return body<3>(q, m, n, k, aq, sa, rsq, w, so, out, ldc, ahead, nw, nblk, nstrips, nx.k);
++    default: return body<4>(q, m, n, k, aq, sa, rsq, w, so, out, ldc, ahead, nw, nblk, nstrips, nx.k);
++  }
++  };
++  static const bool timed = std::getenv("XEN_QAT_ROWS_TIME") != nullptr;  // kernel times and the gaps between them (needs a profiling queue, eager steps)
++  if (!timed || q.ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording) return run();
++  sycl::event e = run();
++  struct T { sycl::event e; int n, k, m; const uint8_t *w; const sycl::half *so; const int8_t *aq; const float *sa, *rsq; float *out; int ldc; };
++  static std::vector<T> ev;
++  static int steps = 0;
++  ev.push_back({e, n, k, m, w, so, aq, sa, rsq, out, ldc});
++  if (n > 100000) {  // the head: the step is over
++    e.wait();
++    if (++steps % 20 == 0) {
++      std::map<std::string, std::vector<double>> d;
++      auto st = [](const sycl::event &x) { return static_cast<double>(x.get_profiling_info<sycl::info::event_profiling::command_start>()) / 1000; };
++      auto en = [](const sycl::event &x) { return static_cast<double>(x.get_profiling_info<sycl::info::event_profiling::command_end>()) / 1000; };
++      for (size_t i = 0; i < ev.size(); ++i) {
++        d["kernel n=" + std::to_string(ev[i].n) + " k=" + std::to_string(ev[i].k)].push_back(en(ev[i].e) - st(ev[i].e));
++        if (i) d["gap after n=" + std::to_string(ev[i - 1].n) + " k=" + std::to_string(ev[i - 1].k)].push_back(st(ev[i].e) - en(ev[i - 1].e));
++      }
++      std::fprintf(stderr, "qat_rows step %d rows %d: first to last %.2f ms\n", steps, m, (en(ev.back().e) - st(ev.front().e)) / 1000);
++      for (auto &[nm, v] : d) {
++        double t = 0;
++        for (double x : v) t += x;
++        std::sort(v.begin(), v.end());
++        std::fprintf(stderr, "  %-28s x%-3zu median %7.1f us  sum %7.3f ms  (min %.1f max %.1f)\n", nm.c_str(), v.size(), v[v.size() / 2], t / 1000, v.front(), v.back());
++      }
++    }
++    if (steps == 90 && std::getenv("XEN_QAT_ROWS_REPLAY")) {  // the same GEMMs back to back, one ingredient replaced at a time
++      auto mk = [&](size_t b) { return static_cast<uint8_t *>(sycl::aligned_alloc_device(4096, b, q)); };
++      auto *aq2 = reinterpret_cast<int8_t *>(mk(32 * 19968));
++      auto *sa2 = reinterpret_cast<float *>(mk(32 * 256 * 4)), *rs2 = reinterpret_cast<float *>(mk(32 * 256 * 4));
++      auto *out2 = reinterpret_cast<float *>(mk(32ull * 39936 * 4));
++      q.memcpy(aq2, aq, 32 * 6656), q.memcpy(sa2, sa, 32 * 26 * 4), q.memcpy(rs2, rsq, 32 * 26 * 4).wait();
++      const std::vector<T> rec = ev;
++      std::vector<const uint8_t *> cw(rec.size());
++      std::vector<const sycl::half *> cs(rec.size());
++      size_t held = 0;
++      for (size_t i = 0; i < 40 && i < rec.size(); ++i) {  // fresh copies of the first ten layers
++        const size_t b = static_cast<size_t>(rec[i].n) * rec[i].k / 2, sb = static_cast<size_t>(rec[i].n / 16) * (rec[i].k / 256) * 64;
++        uint8_t *x = mk(b), *y = mk(sb);
++        if (!x || !y) break;
++        q.memcpy(x, rec[i].w, b), q.memcpy(y, rec[i].so, sb).wait();
++        cw[i] = x, cs[i] = reinterpret_cast<sycl::half *>(y), held += b;
++      }
++      std::fprintf(stderr, "replay: %.2f GB of fresh copies\n", static_cast<double>(held) / 1e9);
++      for (int v = 0; v < 6; ++v) {
++        static const char *nm[] = {"as recorded", "fresh activations", "fresh output", "fresh act + out", "fresh weights (10 layers)", "all fresh (10 layers)"};
++        const size_t cnt = v >= 4 ? 40 : rec.size() - 1;
++        std::map<int, double> t;
++        std::map<int, int> c;
++        for (int r = 0; r < 6; ++r) {
++          std::vector<sycl::event> es;
++          for (size_t i = 0; i < cnt; ++i) {
++            const T &x = rec[i];
++            const bool fa = v == 1 || v == 3 || v == 5, fo = v == 2 || v == 3 || v == 5, fw = v >= 4 && cw[i];
++            const int8_t *A = fa ? aq2 : x.aq;
++            const float *S = fa ? sa2 : x.sa, *R = fa ? rs2 : x.rsq;
++            float *O = fo ? out2 : x.out;
++            const uint8_t *W = fw ? cw[i] : x.w;
++            const sycl::half *Q = fw ? cs[i] : x.so;
++            es.push_back(m > 24 ? body<4>(q, m, x.n, x.k, A, S, R, W, Q, O, x.ldc, ahead, nullptr, 0, 1, 0) : m > 16 ? body<3>(q, m, x.n, x.k, A, S, R, W, Q, O, x.ldc, ahead, nullptr, 0, 1, 0) : body<2>(q, m, x.n, x.k, A, S, R, W, Q, O, x.ldc, ahead, nullptr, 0, 1, 0));
++          }
++          q.wait();
++          if (r) for (size_t i = 0; i < cnt; ++i) t[rec[i].n + rec[i].k] += static_cast<double>(es[i].get_profiling_info<sycl::info::event_profiling::command_end>() - es[i].get_profiling_info<sycl::info::event_profiling::command_start>()) / 1000, ++c[rec[i].n + rec[i].k];
++        }
++        std::fprintf(stderr, "replay rows %d %-26s gate|up %.1f  down %.1f  o %.1f  qkvg %.1f us\n", m, nm[v], t[39936 + 6656] / c[39936 + 6656], t[6656 + 19968] / c[6656 + 19968], t[6656 + 4096] / c[6656 + 4096], t[8704 + 6656] / c[8704 + 6656]);
++      }
++      for (size_t i = 0; i < 40; ++i) if (cw[i]) sycl::free(const_cast<uint8_t *>(cw[i]), q), sycl::free(const_cast<sycl::half *>(cs[i]), q);
++      sycl::free(aq2, q), sycl::free(sa2, q), sycl::free(rs2, q), sycl::free(out2, q);
++    }
++    ev.clear();
++  }
++  return e;
++}
++class QatRowsCopyCols;
++sycl::event qat_rows_copy_cols(sycl::queue &q, int k, const uint8_t *sw, const sycl::half *sso, uint8_t *dw, sycl::half *dso, int count, const int32_t *src, const int32_t *dst) {
++  const auto *s = reinterpret_cast<const uint32_t *>(sw);
++  auto *d = reinterpret_cast<uint32_t *>(dw);
++  const int nd = k / 8, ng = k / 256;
++  return q.parallel_for<QatRowsCopyCols>(sycl::range<2>(static_cast<size_t>(count), static_cast<size_t>(nd)), [=](sycl::id<2> id) {
++    const size_t i = id[0], j = id[1], a = static_cast<size_t>(src[i]), b = static_cast<size_t>(dst[i]);
++    d[(b / 16 * nd + j) * 16 + b % 16] = s[(a / 16 * nd + j) * 16 + a % 16];
++    if (j < static_cast<size_t>(ng)) {
++      dso[(b / 16 * ng + j) * 32 + b % 16] = sso[(a / 16 * ng + j) * 32 + a % 16];
++      dso[(b / 16 * ng + j) * 32 + 16 + b % 16] = sso[(a / 16 * ng + j) * 32 + 16 + a % 16];
++    }
++  });
++}
++}  // namespace xenithium:kernels
+diff --git a/src/kernels/gemm/strip4.cpp b/src/kernels/gemm/strip4.cpp
+new file mode 100644
+index 0000000..72e1091
+--- /dev/null
++++ b/src/kernels/gemm/strip4.cpp
+@@ -0,0 +1,147 @@
++// See strip4.hpp; the GEMM body is qat_rows.cpp's with 128-weight groups. New file for this checkout (not upstream).
++#include "xenithium/kernels/gemm/strip4.hpp"
++
++#include <sycl/ext/intel/esimd.hpp>
++
++#include <stdexcept>
++
++namespace xenithium::kernels {
++namespace {
++namespace esimd = sycl::ext::intel::esimd;
++namespace xmx = esimd::xmx;
++using bf16 = sycl::ext::oneapi::bfloat16;
++template <int RB>
++class Strip4K;
++class Strip4BuildK;
++class Strip4QuantK;
++constexpr auto kA = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>, esimd::alignment<64>};
++constexpr auto kC = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>};
++constexpr int kG = 128;
++
++template <int RB>
++sycl::event body(sycl::queue &q, int m, const Strip4 &mt, const int8_t *aq, const float *sa, const float *rsq, float *out) {
++  const int n = mt.n, k = mt.k, ng = k / kG, ahead = 2;
++  const uint8_t *w = mt.w;
++  const sycl::half *so = mt.so;
++  return q.parallel_for<Strip4K<RB>>(sycl::nd_range<1>(static_cast<size_t>(n / 16), 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
++    const int strip = static_cast<int>(it.get_global_id(0));
++    const uint8_t *wp = w + static_cast<size_t>(strip) * 8 * k;
++    const sycl::half *sp = so + static_cast<size_t>(strip) * ng * 32;
++    const int n64 = k / 64;
++    auto pf = [&](int j) SYCL_ESIMD_FUNCTION { esimd::prefetch<uint64_t, 64>(reinterpret_cast<const uint64_t *>(wp + j * 512), kA); };
++#pragma unroll 1
++    for (int j = 0; j < ahead && j < n64; ++j) pf(j);
++    esimd::prefetch<uint32_t, 32>(reinterpret_cast<const uint32_t *>(sp), kC);
++    esimd::simd<float, RB * 128> acc(0.f);
++    const esimd::simd<uint32_t, RB * 8> goff(0, static_cast<uint32_t>(ng) * 4);
++#pragma unroll 1
++    for (int g = 0; g < ng; ++g) {
++      if ((g & 1) == 0 && g + 2 < ng) esimd::prefetch<uint32_t, 32>(reinterpret_cast<const uint32_t *>(sp + (g + 2) * 32), kC);
++      esimd::simd<int32_t, RB * 128> ia(0);
++#pragma unroll
++      for (int c = 0; c < 2; ++c) {
++        const int j = g * 2 + c;
++        if (j + ahead < n64) pf(j + ahead);
++        esimd::simd<uint64_t, 64> rw = esimd::block_load<uint64_t, 64>(reinterpret_cast<const uint64_t *>(wp + j * 512), kA);
++        esimd::simd<uint32_t, 128> raw = rw.bit_cast_view<uint32_t>();
++        esimd::simd<uint32_t, 128> hi = (raw >> 4) & 0x0f0f0f0fu;
++        raw &= 0x0f0f0f0fu;
++        const esimd::simd<int8_t, RB * 256> a0 = esimd::load_2d<int8_t, 32, RB * 8>(aq, k - 1, m - 1, k - 1, g * kG + c * 64, 0, kC);
++        const esimd::simd<int8_t, RB * 256> a1 = esimd::load_2d<int8_t, 32, RB * 8>(aq, k - 1, m - 1, k - 1, g * kG + c * 64 + 32, 0, kC);
++        const esimd::simd<uint8_t, 512> b0 = raw.bit_cast_view<uint8_t>(), b1 = hi.bit_cast_view<uint8_t>();
++#pragma unroll
++        for (int rb = 0; rb < RB; ++rb) {
++          esimd::simd<int32_t, 128> x = ia.template select<128, 1>(rb * 128);
++          x = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, int8_t>(x, b0, esimd::simd<int8_t, 256>(esimd::simd<int8_t, RB * 256>(a0).template select<256, 1>(rb * 256)));
++          x = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, int8_t>(x, b1, esimd::simd<int8_t, 256>(esimd::simd<int8_t, RB * 256>(a1).template select<256, 1>(rb * 256)));
++          ia.template select<128, 1>(rb * 128) = x;
++        }
++      }
++      esimd::simd<float, RB * 8> sag = esimd::gather<float, RB * 8>(sa + g, goff, kC), rsg = esimd::gather<float, RB * 8>(rsq + g, goff, kC);
++      esimd::simd<sycl::half, 32> soh = esimd::block_load<sycl::half, 32>(sp + g * 32, kA);
++      const esimd::simd<float, 16> sc = esimd::simd<sycl::half, 16>(soh.select<16, 1>(0));
++      esimd::simd<float, 16> of = esimd::simd<sycl::half, 16>(soh.select<16, 1>(16));
++      of *= sc;
++#pragma unroll
++      for (int r = 0; r < RB * 8; ++r) {
++        esimd::simd<float, 16> f = ia.template select<16, 1>(r * 16);
++        f *= static_cast<float>(sag[r]);
++        acc.template select<16, 1>(r * 16) += f * sc + of * static_cast<float>(rsg[r]);
++      }
++    }
++#pragma unroll
++    for (int r = 0; r < RB * 8; ++r)
++      if (r < m) esimd::block_store<float, 16>(out + static_cast<size_t>(r) * n + strip * 16, esimd::simd<float, 16>(acc.template select<16, 1>(r * 16)));
++  });
++}
++}  // namespace
++
++sycl::event strip4_build(sycl::queue &q, const Strip4 &m, int col0, int cols, const bf16 *src) {
++  if (m.n % 16 || m.k % kG || col0 % 16 || cols % 16) throw std::invalid_argument("strip4_build: n % 16, k % 128");
++  const int k = m.k, ng = k / kG;
++  uint32_t *w = reinterpret_cast<uint32_t *>(m.w);
++  sycl::half *so = m.so;
++  return q.parallel_for<Strip4BuildK>(sycl::range<2>(static_cast<size_t>(cols), static_cast<size_t>(ng)), [=](sycl::id<2> id) {
++    const int c = static_cast<int>(id[0]), g = static_cast<int>(id[1]);
++    const bf16 *p = src + static_cast<size_t>(c) * k + g * kG;
++    float x[kG], lo = 0.f, hi = 0.f;
++    for (int i = 0; i < kG; ++i) x[i] = static_cast<float>(p[i]), lo = sycl::fmin(lo, x[i]), hi = sycl::fmax(hi, x[i]);
++    float bs = 0.f, bo = 0.f, be = 3e38f;
++    for (int t = 0; t < 14; ++t) {
++      const float f = 1.f - 0.035f * static_cast<float>(t);
++      float s = (hi - lo) * f / 15.f, o = lo * f;  // weight = s x code + o
++      if (!(s > 0.f)) s = 1e-6f;
++      for (int pass = 0; pass < 2; ++pass) {
++        float sc = 0, scc = 0, sx = 0, scx = 0, e = 0;
++        for (int i = 0; i < kG; ++i) {
++          const float q0 = sycl::clamp(sycl::rint((x[i] - o) / s), 0.f, 15.f), d = x[i] - (s * q0 + o);
++          sc += q0, scc += q0 * q0, sx += x[i], scx += q0 * x[i], e += d * d;
++        }
++        if (e < be) be = e, bs = s, bo = o;
++        const float den = scc - sc * sc / kG;  // least squares for these codes
++        if (den <= 0.f) break;
++        const float s2 = (scx - sc * sx / kG) / den;
++        if (!(s2 > 0.f)) break;
++        o = (sx - s2 * sc) / kG, s = s2;
++      }
++    }
++    const sycl::half hs = static_cast<sycl::half>(sycl::fmax(bs, 1e-6f));
++    const float s = static_cast<float>(hs);
++    const sycl::half ho = static_cast<sycl::half>(bo / s);
++    const float o = static_cast<float>(ho);
++    const int col = col0 + c, strip = col / 16, ln = col % 16;
++    so[(static_cast<size_t>(strip) * ng + g) * 32 + ln] = hs, so[(static_cast<size_t>(strip) * ng + g) * 32 + 16 + ln] = ho;
++    for (int d = 0; d < kG / 8; ++d) {
++      uint32_t v = 0;
++      for (int b = 0; b < 8; ++b) v |= static_cast<uint32_t>(sycl::clamp(sycl::rint(x[d * 8 + b] / s - o), 0.f, 15.f)) << (4 * b);
++      w[static_cast<size_t>(strip) * 2 * k + (static_cast<size_t>(g) * 16 + d) * 16 + ln] = v;
++    }
++  });
++}
++
++sycl::event strip4_quant(sycl::queue &q, int m, int k, const bf16 *x, int8_t *aq, float *sa, float *rsq) {
++  const int ng = k / kG;
++  return q.parallel_for<Strip4QuantK>(sycl::range<1>(static_cast<size_t>(m) * ng), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
++    const size_t i = id[0];
++    const esimd::simd<float, kG> f = esimd::block_load<bf16, kG>(x + i * kG);
++    const float amax = esimd::hmax<float>(esimd::abs(f));
++    const float s = amax > 0.f ? amax / 127.f : 0.f, inv = amax > 0.f ? 127.f / amax : 0.f;
++    esimd::simd<int32_t, kG> v = esimd::rnde<float, kG>(f * inv);
++    esimd::simd<int8_t, kG> o;
++#pragma unroll
++    for (int b = 0; b < 2; ++b) o.select<32, 1>(b * 64) = v.select<32, 2>(b * 64), o.select<32, 1>(b * 64 + 32) = v.select<32, 2>(b * 64 + 1);
++    esimd::block_store<int8_t, kG>(aq + i * kG, o);
++    sa[i] = s, rsq[i] = s * static_cast<float>(esimd::reduce<int32_t>(v, std::plus<>()));
++  });
++}
++
++sycl::event strip4_gemm(sycl::queue &q, int m, const Strip4 &w, const int8_t *aq, const float *sa, const float *rsq, float *out) {
++  if (m < 1 || m > 32 || !w.valid()) throw std::invalid_argument("strip4_gemm: 1..32 rows");
++  switch ((m + 7) / 8) {
++    case 1: return body<1>(q, m, w, aq, sa, rsq, out);
++    case 2: return body<2>(q, m, w, aq, sa, rsq, out);
++    case 3: return body<3>(q, m, w, aq, sa, rsq, out);
++    default: return body<4>(q, m, w, aq, sa, rsq, out);
++  }
++}
++}  // namespace xenithium:kernels
+diff --git a/src/kernels/residual/muse_pair_norm.cpp b/src/kernels/residual/muse_pair_norm.cpp
+index 5094ab0..974cb2b 100644
+--- a/src/kernels/residual/muse_pair_norm.cpp
++++ b/src/kernels/residual/muse_pair_norm.cpp
+@@ -1,5 +1,7 @@
+ // Xenithium · fused Muse sublayer epilogue (ESIMD): see muse_pair_norm.hpp.
++#include "xenithium/kernels/gemm/qat_rows.hpp"
+ #include "xenithium/kernels/residual/muse_pair_norm.hpp"
++#include "xenithium/kernels/gemm/qat_rows.hpp"
+ 
+ #include <cstdint>
+ #include <functional>
+@@ -165,6 +167,7 @@ sycl::event launch_fused(
+     const uint8_t *lane_peer) {
+   constexpr bool kHasWire = (WIRE_MODE != 0 && WIRE_MODE != 4);
+   const int ng = n / kGroupCols;
++  const bool dec = DO_QAT && qat_rows_use(rows);
+   uint32_t *const wire_inbox = (kHasWire && !QUAD) ? wire->inbox : nullptr;
+   uint32_t *const wire_peer = (kHasWire && !QUAD) ? wire->peer_inbox : nullptr;
+   const mail::QuadPeers qp = (kHasWire && QUAD) ? mail::quad_peers(wire->quad) : mail::QuadPeers{};
+@@ -325,7 +328,8 @@ sycl::event launch_fused(
+           // TP1 (no wire): round fp32 partial -> bf16 (matches post_norm_add_rmsnorm bf16_round).
+ #pragma unroll
+           for (int ch = 0; ch < kChunksPerGroup; ++ch) {
+-            const esimd::simd<float, kChunk> pf = esimd::block_load<float, kChunk>(part + base + ch * kChunk);
++            esimd::simd<float, kChunk> pf = esimd::block_load<float, kChunk>(part + base + ch * kChunk);
++            if (lane_own) pf += esimd::block_load<float, kChunk>(reinterpret_cast<const float *>(lane_own) + base + ch * kChunk);  // the GEMM's second partial sum
+             const esimd::simd<bf16, kChunk> ob = pf;
+             o_bf16.template select<kChunk, 1>(ch * kChunk) = ob;
+             const esimd::simd<float, kChunk> of = ob;
+@@ -411,8 +415,9 @@ sycl::event launch_fused(
+           const float inv_q = amax > 1e-30f ? (127.0f / amax) : 0.0f;
+           qat_sa[static_cast<size_t>(row) * static_cast<size_t>(ng) + static_cast<size_t>(g)] = s;
+           const size_t rs_row = static_cast<size_t>(row) * static_cast<size_t>(ng_pad);
+-          qat_rs[rs_row + static_cast<size_t>(g)] = static_cast<bf16>(rsum);
+-          if (g == 0) {
++          if (!dec) qat_rs[rs_row + static_cast<size_t>(g)] = static_cast<bf16>(rsum);
++          esimd::simd<float, kChunk> qsum(0.0f);
++          if (g == 0 && !dec) {
+             for (int gp = ng; gp < ng_pad; ++gp) qat_rs[rs_row + static_cast<size_t>(gp)] = static_cast<bf16>(0.0f);
+           }
+ #pragma unroll
+@@ -422,9 +427,17 @@ sycl::event launch_fused(
+             qv = esimd::min<float, kChunk>(esimd::max<float, kChunk>(qv, esimd::simd<float, kChunk>(-127.0f)),
+                                            esimd::simd<float, kChunk>(127.0f));
+             esimd::simd<int8_t, kChunk> qb = esimd::convert<int8_t>(esimd::convert<int32_t>(qv));
++            if (dec) {  // even k first, then odd k (qat_rows.hpp)
++              esimd::simd<int8_t, kChunk> qp;
++              qp.template select<kChunk / 2, 1>(0) = qb.template select<kChunk / 2, 2>(0);
++              qp.template select<kChunk / 2, 1>(kChunk / 2) = qb.template select<kChunk / 2, 2>(1);
++              qb = qp;
++              qsum += qv;
++            }
+             esimd::block_store<uint32_t, kChunk / 4>(reinterpret_cast<uint32_t *>(qat_aq + base + ch * kChunk),
+                                                      qb.template bit_cast_view<uint32_t>().read());
+           }
++          if (dec) reinterpret_cast<float *>(qat_rs)[static_cast<size_t>(row) * static_cast<size_t>(ng) + static_cast<size_t>(g)] = s * esimd::reduce<float>(qsum, std::plus<>{});
+         }
+       });
+ }
+@@ -517,7 +530,7 @@ sycl::event muse_pair_post_norm_rmsnorm_qat(
+                                   xn_out, qat_aq, qat_sa, qat_rs, ng_pad);
+   }
+   return dispatch_out<0, false>(q, part, nullptr, 0, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered,
+-                                xn_out, qat_aq, qat_sa, qat_rs, ng_pad);
++                                xn_out, qat_aq, qat_sa, qat_rs, ng_pad, reinterpret_cast<const uint8_t *>(qat_rows_second()));
+ }
+ 
+ 
+diff --git a/src/rt/fabric.cpp b/src/rt/fabric.cpp
+index 5fee3b9..19a195b 100644
+--- a/src/rt/fabric.cpp
++++ b/src/rt/fabric.cpp
+@@ -1,4 +1,5 @@
+ // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
++#include <cstdlib>
+ #include "xenithium/rt/fabric.hpp"
+ 
+ #include <cstdio>
+@@ -72,7 +73,7 @@ Fabric::Fabric(const l0::Loader &loader, std::vector<size_t> ranks, bool profili
+     }
+   }
+ 
+-  const sycl::property_list props = queue_props(profiling_);
++  const sycl::property_list props = queue_props(profiling_ || std::getenv("XEN_QAT_ROWS_TIME"));
+   compute_.reserve(sdevs_.size());
+   copy_.reserve(sdevs_.size());
+   for (size_t i = 0; i < sdevs_.size(); ++i) {
+diff --git a/tools/muse-engine/main.cpp b/tools/muse-engine/main.cpp
+index 569d10b..7595c98 100644
+--- a/tools/muse-engine/main.cpp
++++ b/tools/muse-engine/main.cpp
+@@ -1,3 +1,4 @@
++#include <sstream>
+ // xenithium-muse-engine: the engine-path forward of Muse-Glimmer-1.5-30B (text only) on one Arc Pro B70: the
+ // checkpoint's W4 ct_zp g32 pack loaded through the engine's DenseStore, every projection and the head on the
+ // engine's W4 XMX GEMMs (w4a16_gemm_rows / w4a16_gemm_pf), the gated GQA / norms / SwiGLU kernels in
+@@ -57,6 +58,239 @@ std::vector<int32_t> parse_tokens(const std::string &s) {
+   return out;
+ }
+ 
++// --score: tokens (raw int32 file) [0, from) are prefilled, the rest go through the speculative verify path in chains of `rows`,
++// every row kept. Writes, per scored position (the prediction of token i + 1 after token i): out.lp fp32 log-prob of the actual next
++// token, out.top int32 [32] ids + out.toplp fp32 [32] log-probs of the 32 best tokens, out.argmax int32.
++void run_score(muse::EngineModel &m, const std::string &path, int from, int rows, const std::string &out_base, const std::string &sweep) {
++  std::ifstream f(path, std::ios::binary);
++  const std::string b((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
++  std::vector<int32_t> t(b.size() / 4);
++  std::copy(b.begin(), b.begin() + static_cast<std::ptrdiff_t>(t.size() * 4), reinterpret_cast<char *>(t.data()));
++  const int n = static_cast<int>(t.size()), V = static_cast<int>(m.vocab()), chunk = m.prefill_chunk();
++  if (from < 1 || from >= n - 1) throw std::runtime_error("--score-from outside the token file");
++  auto now = [] { return std::chrono::steady_clock::now(); };
++  auto t0 = now();
++  m.begin(0);
++  const int base = sweep.empty() ? from : from / 64 * 64;  // --score-sweep cut[:units],..: one prefill, one snapshot, a pass per setting
++  for (int at = 0; at < base; at += chunk) m.prefill(0, t.data() + at, std::min(chunk, base - at), -1);
++  const int snap = sweep.empty() ? -1 : m.snap_save(0);
++  std::vector<std::string> sets;
++  for (size_t at = 0; at <= sweep.size();) {
++    const size_t c = std::min(sweep.find(',', at), sweep.size());
++    sets.push_back(sweep.substr(at, c - at)), at = c + 1;
++  }
++  std::printf("score: prefilled %d tokens in %.2f s\n", from, std::chrono::duration<double>(now() - t0).count());
++  for (const std::string &set : sets) {
++  std::string out = out_base;
++  if (!set.empty()) {
++    out += ".c" + set;
++    const size_t colon = set.find(':');
++    m.debug_set_glob(std::stof(set.substr(0, colon)), colon == std::string::npos ? 0 : std::stoi(set.substr(colon + 1)));
++    m.snap_restore(0, snap);
++    if (from > base) m.prefill(0, t.data() + base, from - base, -1);
++    m.prof_reset();
++    std::printf("setting %s: ", set.c_str());
++  }
++  std::ofstream lp(out + ".lp", std::ios::binary), tp(out + ".top", std::ios::binary), tl(out + ".toplp", std::ios::binary);
++  std::vector<float> L;
++  double nll = 0;
++  int64_t cnt = 0, hit = 0;
++  double ver = 0;
++  for (int at = from; at + 1 < n; at += rows) {
++    const int r = std::min(rows, n - 1 - at);
++    auto tv = now();
++    m.verify({{0, t.data() + at, r, nullptr}});
++    std::vector<int32_t> pk(static_cast<size_t>(r));
++    m.picks(r, pk.data());
++    ver += std::chrono::duration<double, std::milli>(now() - tv).count();
++    m.logits(r, L);
++    for (int j = 0; j < r; ++j) {
++      const float *x = L.data() + static_cast<size_t>(j) * V;
++      const float mx = *std::max_element(x, x + V);
++      double z = 0;
++      for (int v = 0; v < V; ++v) z += std::exp(static_cast<double>(x[v] - mx));
++      const double lz = std::log(z) + mx;
++      const float l = static_cast<float>(x[t[static_cast<size_t>(at + j + 1)]] - lz);
++      nll -= l, ++cnt, hit += pk[static_cast<size_t>(j)] == t[static_cast<size_t>(at + j + 1)];
++      lp.write(reinterpret_cast<const char *>(&l), 4);
++      std::vector<int32_t> id(static_cast<size_t>(V));
++      for (int v = 0; v < V; ++v) id[static_cast<size_t>(v)] = v;
++      std::partial_sort(id.begin(), id.begin() + 32, id.end(), [&](int a, int c) { return x[a] > x[c] || (x[a] == x[c] && a < c); });
++      for (int k = 0; k < 32; ++k) {
++        const float q = static_cast<float>(x[id[static_cast<size_t>(k)]] - lz);
++        tp.write(reinterpret_cast<const char *>(&id[static_cast<size_t>(k)]), 4), tl.write(reinterpret_cast<const char *>(&q), 4);
++      }
++    }
++    std::vector<int32_t> nx(t.begin() + at + 1, t.begin() + at + 1 + r);
++    m.accept({{r, nx.data(), 0, nullptr}});
++  }
++  std::printf("score: positions %lld nll %.6f ppl %.5f top1 %.4f verify+picks %.3f ms per %d-row step\n", static_cast<long long>(cnt), nll / cnt, std::exp(nll / cnt),
++              static_cast<double>(hit) / cnt, ver / ((cnt + rows - 1) / rows), rows);
++  std::fflush(stdout);
++  m.prof_print(set.c_str());
++  }
++}
++
++// --steptime P[,P..]: wall time of the speculative loop's two halves at context depth P (KV contents undefined, so drafts are junk;
++// the kernels' work does not depend on the values). Keeps up to 6 rows of the deepest tree path per step, as real decoding does.
++void run_steptime(muse::EngineModel &m, const std::string &depths, int steps) {
++  auto now = [] { return std::chrono::steady_clock::now(); };
++  auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
++  std::vector<int32_t> pr(2304);
++  for (size_t i = 0; i < pr.size(); ++i) pr[i] = 1000 + static_cast<int32_t>((i * 7919) % 50000);
++  for (int32_t P : parse_tokens(depths)) {
++    m.begin(0);
++    for (int at = 0; at < static_cast<int>(pr.size()); at += m.prefill_chunk()) m.prefill(0, pr.data() + at, std::min<int>(m.prefill_chunk(), static_cast<int>(pr.size()) - at), -1);
++    m.debug_set_pos(0, P);
++    int32_t next = 1000;
++    const int dep = m.draft_depth(1);
++    auto drafts = m.first_drafts(0, next, dep, 1);
++    std::vector<double> tv, ta, tt;
++    double rows_sum = 0, keep_sum = 0;
++    for (int s = 0; s < steps + 8; ++s) {
++      if (s == 8) m.prof_reset();
++      std::vector<int32_t> tk{next};
++      tk.insert(tk.end(), drafts.begin(), drafts.end());
++      auto par = m.draft_parents(0);
++      const int R = static_cast<int>(tk.size());
++      const bool tree = static_cast<int>(par.size()) == R && R > 1;
++      auto t0 = now();
++      m.verify({{0, tk.data(), R, tree ? par.data() : nullptr}});
++      std::vector<int32_t> pk(static_cast<size_t>(R));
++      m.picks(R, pk.data());
++      auto t1 = now();
++      std::vector<int32_t> path{0};
++      if (tree) {
++        std::vector<int> dp(static_cast<size_t>(R), 0);
++        int b = 0;
++        for (int r = 1; r < R; ++r) dp[static_cast<size_t>(r)] = dp[static_cast<size_t>(par[static_cast<size_t>(r)])] + 1, b = dp[static_cast<size_t>(r)] > dp[static_cast<size_t>(b)] ? r : b;
++        path.clear();
++        for (int r = b; r >= 0; r = r ? par[static_cast<size_t>(r)] : -1) path.insert(path.begin(), r);
++        if (path.size() > 6) path.resize(6);
++      } else {
++        while (static_cast<int>(path.size()) < std::min(6, R)) path.push_back(static_cast<int32_t>(path.size()));
++      }
++      const int keep = static_cast<int>(path.size());
++      std::vector<int32_t> nx;
++      for (int r = 0; r < keep; ++r) nx.push_back(1000 + (s * 31 + r) % 50000);
++      next = nx.back();
++      auto d = m.accept({{keep, nx.data(), dep, tree ? path.data() : nullptr}});
++      auto t2 = now();
++      drafts = d.empty() ? std::vector<int32_t>{} : std::move(d[0]);
++      if (s >= 8) tv.push_back(ms(t0, t1)), ta.push_back(ms(t1, t2)), tt.push_back(ms(t0, t2)), rows_sum += R, keep_sum += keep;
++    }
++    auto med = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
++    std::printf("steptime depth %d: verify %.2f + accept/draft %.2f = %.2f ms (medians of %d steps, rows %.1f, keep %.1f)\n", P, med(tv), med(ta), med(tt), steps, rows_sum / steps, keep_sum / steps);
++    std::fflush(stdout);
++  }
++}
++
++// --replay FILE[,FILE..]: int32 {prompt_n, ids...} per file. Prefills the prompt, then walks the rest as if every draft step had accepted
++// 6 tokens of it; with XEN_DFLASH_DUMP the drafter's passes land in the dump (paired comparisons of drafters on one text).
++void run_replay(muse::EngineModel &m, const std::string &files) {
++  std::stringstream ss(files);
++  std::string fn;
++  uint64_t key = 1;
++  std::vector<int32_t> held;  // a snapshot of the last long prompt (files of one domain follow each other)
++  int snap = -1;
++  while (std::getline(ss, fn, ',')) {
++    std::FILE *f = std::fopen(fn.c_str(), "rb");
++    if (!f) throw std::runtime_error("replay: cannot open " + fn);
++    std::vector<int32_t> t;
++    int32_t x, pn = 0;
++    if (std::fread(&pn, 4, 1, f) != 1) throw std::runtime_error("replay: empty file");
++    while (std::fread(&x, 4, 1, f) == 1) t.push_back(x);
++    std::fclose(f);
++    const int ch = m.prefill_chunk(), cut = (pn - 2304) / ch * ch;  // the rows after the snapshot refill the drafter's window
++    int at0 = 0;
++    if (snap >= 0 && cut >= static_cast<int>(held.size()) && std::equal(held.begin(), held.end(), t.begin())) {
++      m.snap_restore(0, snap), at0 = static_cast<int>(held.size());
++    } else {
++      if (snap >= 0) m.snap_free(snap), snap = -1;
++      m.begin(0);
++      if (cut >= 16384) {
++        for (; at0 < cut; at0 += ch) m.prefill(0, t.data() + at0, ch, -1);
++        snap = m.snap_save(0), held.assign(t.begin(), t.begin() + cut);
++      }
++    }
++    m.draft_text(0, std::vector<int32_t>(t.begin(), t.begin() + pn));
++    for (int at = at0; at < pn; at += m.prefill_chunk()) m.prefill(0, t.data() + at, std::min<int>(m.prefill_chunk(), pn - at), -1);
++    m.draft_sampling(0, ++key, 0, 0.f);
++    (void)m.first_drafts(0, t[static_cast<size_t>(pn)], m.draft_depth(1), 1);
++    size_t at = static_cast<size_t>(pn);
++    int steps = 0;
++    for (; at + 9 < t.size(); at += 6, ++steps) {
++      m.verify({{0, t.data() + at, 8, nullptr}});
++      std::vector<int32_t> pk(8);
++      m.picks(8, pk.data());
++      m.draft_sampling(0, key, static_cast<uint64_t>(at) + 7 - static_cast<uint64_t>(pn), 0.f);
++      (void)m.accept({{6, t.data() + at + 1, m.draft_depth(1), nullptr}});
++    }
++    std::printf("replay %s: %d steps\n", fn.c_str(), steps);
++    std::fflush(stdout);
++  }
++}
++
++// --capture-text FILE (a server's XEN_TEXT_LOG) --capture-dir DIR: per request DIR/NNNNN.cap, the drafter's training inputs:
++// int32 {rows, first position, prompt tokens, hidden}, ids [rows], taps bf16 [rows][5 hidden], head input bf16 [rows - r0][hidden] from row
++// r0 = prompt - 1 - first position on. The rows start at most 2048 before the reply.
++void run_capture_text(muse::EngineModel &m, const std::string &file, const std::string &dir, int first) {
++  std::FILE *f = std::fopen(file.c_str(), "rb");
++  if (!f) throw std::runtime_error("capture-text: cannot open " + file);
++  std::vector<std::pair<std::vector<int32_t>, int>> req;
++  int32_t h[2];
++  while (std::fread(h, 4, 2, f) == 2) {
++    std::vector<int32_t> t(static_cast<size_t>(h[1]));
++    if (std::fread(t.data(), 4, t.size(), f) != t.size()) break;
++    if (h[0] == 1) req.push_back({t, h[1]});
++    else if (!req.empty()) req.back().first.insert(req.back().first.end(), t.begin(), t.end());
++  }
++  std::fclose(f);
++  const int H = m.config().hidden, chunk = m.prefill_chunk();
++  // requests that share a long prefix with the next ones: prefilled once, snapshotted at a chunk boundary
++  std::vector<int32_t> held;  // the snapshot's tokens
++  int snap = -1;
++  for (size_t i = static_cast<size_t>(first); i < req.size(); ++i) {
++    const auto &t = req[i].first;
++    const int P = req[i].second, T = static_cast<int>(t.size()), from = std::max(0, P - 2048), r0 = P - 1 - from;
++    if (T - P < 64) continue;
++    int at0 = 0;
++    if (snap >= 0 && held.size() < t.size() && static_cast<int>(held.size()) <= from && std::equal(held.begin(), held.end(), t.begin())) {
++      m.snap_restore(0, snap), at0 = static_cast<int>(held.size());
++    } else {
++      if (snap >= 0) m.snap_free(snap), snap = -1, held.clear();
++      m.begin(0);
++      int share = 0;
++      if (i + 1 < req.size()) while (share < from && share < req[i + 1].second && t[static_cast<size_t>(share)] == req[i + 1].first[static_cast<size_t>(share)]) ++share;
++      share = std::min(share, from) / chunk * chunk;
++      if (share >= 8192) {
++        for (; at0 < share; at0 += chunk) m.prefill(0, t.data() + at0, chunk, -1);
++        snap = m.snap_save(0), held.assign(t.begin(), t.begin() + share);
++      }
++    }
++    m.capture_enable(true);
++    std::vector<uint16_t> tp, hd, taps, head;
++    for (int at = at0; at < T; at += chunk) {
++      const int n = std::min(chunk, T - at);
++      m.prefill(0, t.data() + at, n, -1);
++      if (at + n <= from) continue;
++      m.capture_take(n, tp, hd);
++      const int a = std::max(0, from - at), b = std::max(0, P - 1 - at);
++      if (a < n) taps.insert(taps.end(), tp.begin() + static_cast<std::ptrdiff_t>(a) * 5 * H, tp.end());
++      if (b < n) head.insert(head.end(), hd.begin() + static_cast<std::ptrdiff_t>(b) * H, hd.end());
++    }
++    m.capture_enable(false);
++    char nm[64];
++    std::snprintf(nm, sizeof(nm), "/%05zu.cap", i);
++    std::FILE *o = std::fopen((dir + nm).c_str(), "wb");
++    if (!o) throw std::runtime_error("capture-text: cannot write to " + dir);
++    const int32_t hd4[4] = {T - from, from, P, H};
++    std::fwrite(hd4, 4, 4, o), std::fwrite(t.data() + from, 4, static_cast<size_t>(T - from), o), std::fwrite(taps.data(), 2, taps.size(), o);
++    std::fwrite(head.data(), 2, head.size(), o), std::fclose(o);
++    std::printf("cap %zu: prompt %d + %d, rows %d, head from row %d, prefilled from %d\n", i, P, T - P, T - from, r0, at0), std::fflush(stdout);
++  }
++}
++
+ void usage(const char *a0) {
+   std::fprintf(stderr,
+                "usage: %s --model PACK [--validate]\n"
+@@ -476,6 +710,10 @@ void capture_run_job(muse::EngineModel &m, const Job &job, int max_new, bool qui
+ }  // namespace
+ 
+ int main(int argc, char **argv) {
++  std::string score_path, score_out, steptime, score_sweep, replay, capture_text;
++  int capture_first = 0;
++  int st_steps = 60, tree_wide = 0;
++  int score_from = 0, score_rows = 16;
+   std::string model, prompt, chat, system, effort, tokens_arg, out_path, batch_path, out_dir, ref_dir, capture_dir, capture_eos;
+   std::string vision_parity_dir;
+   int vision_cpu = 0;
+@@ -521,6 +759,17 @@ int main(int argc, char **argv) {
+     else if (a == "--drafter-tree") drafter_tree = std::stoi(need("--drafter-tree"));
+     else if (a == "--drafter-cut") drafter_cut = std::stod(need("--drafter-cut"));
+     else if (a == "--drafter-int4") drafter_int4 = std::stoi(need("--drafter-int4"));
++    else if (a == "--score") score_path = need("--score");
++    else if (a == "--steptime") steptime = need("--steptime");
++    else if (a == "--replay") replay = need("--replay");
++    else if (a == "--capture-text") capture_text = need("--capture-text");
++    else if (a == "--capture-first") capture_first = std::stoi(need("--capture-first"));
++    else if (a == "--steps") st_steps = std::stoi(need("--steps"));
++    else if (a == "--drafter-tree-wide") tree_wide = std::stoi(need("--drafter-tree-wide"));
++    else if (a == "--score-from") score_from = std::stoi(need("--score-from"));
++    else if (a == "--score-sweep") score_sweep = need("--score-sweep");
++    else if (a == "--score-rows") score_rows = std::stoi(need("--score-rows"));
++    else if (a == "--score-out") score_out = need("--score-out");
+     else if (a == "--draft-vocab") draft_vocab = std::stoi(need("--draft-vocab"));
+     else if (a == "--capture-dir") capture_dir = need("--capture-dir");
+     else if (a == "--capture-eos") capture_eos = need("--capture-eos");
+@@ -749,12 +998,12 @@ int main(int argc, char **argv) {
+       j.tokens = parse_tokens(tokens_arg);
+       if (j.tokens.empty()) { std::fprintf(stderr, "no --tokens given\n"); return 2; }
+       jobs.push_back(std::move(j));
+-    } else {
++    } else if (score_path.empty() && steptime.empty() && replay.empty() && capture_text.empty()) {
+       std::fprintf(stderr, "nothing to do: --prompt, --chat, --tokens or --batch\n");
+       return 2;
+     }
+     if (max_new < 0) max_new = 0;
+-    if (!capture_dir.empty()) {
++    if (!capture_dir.empty() && capture_text.empty()) {
+       if (batch_path.empty()) throw std::runtime_error("--capture-dir needs --batch FILE (name<TAB>token ids)");
+       if (drafter_dir.empty()) throw std::runtime_error("--capture-dir needs --drafter DIR (its feature buffers hold the taps)");
+       if (max_new < 1) throw std::runtime_error("--capture-dir needs --max-new N > 0");
+@@ -768,11 +1017,12 @@ int main(int argc, char **argv) {
+     eo.context = context;
+     eo.prefill_chunk = prefill_chunk;
+     eo.quiet = quiet;
++    if (!score_sweep.empty()) eo.snapshots = 2;
+     eo.kv = kv;
+     eo.drafter_dir = drafter_dir;
+     eo.drafter_depth = drafter_depth;
+     eo.drafter_tree = drafter_tree;
+-    eo.drafter_tree_wide = drafter_tree > 0 ? drafter_tree : 15;
++    eo.drafter_tree_wide = tree_wide > 0 ? tree_wide : drafter_tree > 0 ? drafter_tree : 15;
+     eo.draft_vocab = draft_vocab;
+     eo.drafter_cut = drafter_cut;
+     eo.drafter_dense_bytes = drafter_int4 ? 4 : 1;
+@@ -788,6 +1038,19 @@ int main(int argc, char **argv) {
+                   drafter_dir.empty() ? "none" : drafter_dir.c_str(), open_s);
+       std::fflush(stdout);
+     }
++    if (!capture_text.empty()) {
++      run_capture_text(m, capture_text, capture_dir, capture_first);
++    } else if (!replay.empty()) {
++      run_replay(m, replay);
++    } else if (!steptime.empty()) {
++      run_steptime(m, steptime, st_steps);
++      return 0;
++    }
++    if (!score_path.empty()) {
++      if (drafter_dir.empty() || score_out.empty()) throw std::runtime_error("--score needs --drafter DIR (the verify path) and --score-out PREFIX");
++      run_score(m, score_path, score_from, score_rows, score_out, score_sweep);
++      return 0;
++    }
+     for (const Job &job : jobs) {
+       if (!capture_dir.empty()) {
+         if (job.teacher_force) throw std::runtime_error("--capture-dir needs a plain --batch of token ids (no --ref-dir)");
