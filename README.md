@@ -13,6 +13,8 @@ for tuning (llama.cpp on the same tasks: 58.2); 104 on prose, about 169 on the r
 llama.cpp at 100K. Against unmodified B-Line on code, same tasks and seeds: 107.4 -> 144.6.
 Cold 100K prompt, time to first token: 34.5-36 s (0066 42-44, 0065 alone 60-64, unmodified B-Line 55-59, llama.cpp 88-92).
 At short context (4K, code) 0067 measured +0.68 +- 0.43 % NLL against 0066 and +0.16 +- 0.15 % against 0065; details in docs/21.
+Long context works up to the model's 1M: the same 10 graded tasks at 228K / 505K / 938K tokens gave 8 / 9 / 9 correct (9 with short prompts), decode
+144 / 114 / 87 tok/s, reading the prompt 1.7 / 5.4 / 14.8 minutes (one run per task).
 
 ## Report (2026-12-02): Fastest `pi` coding-agent harness on one Arc Pro B70 (`pinkling-b70`)
 

@@ -121,6 +121,29 @@ after 4,100 tokens, 86,016 tokens in all, each with chunk sizes 1,024 and 700, N
 No gain: two staging banks in the prompt attention, chunks of 2,048 rows, prefetch variants, skipping the accumulator clear.
 Switches: `XEN_MUSE_PF_KV_ONLY=0`, `XEN_QAT_MANY_SWIGLU=0`, `XEN_QAT_MANY_B16=0`, `XEN_DFLASH_PF_STRIP=0`.
 
+## Long context: 256K, 512K, 1M
+
+The server starts with the model's full 1,048,576 tokens on one B70 (about 24 of 30 GiB in use, INT8 KV). Measured on 2026-12-23/24 with
+0065-0067 and `CTX=1048576`. Graded tasks (operations, code, science, logistics, astronomy), one run each, temperature 1.0, effort high. The
+documents always come in the same order and the question last, so the core tasks' documents move further from the question as the prompt grows.
+
+| prompt tokens | same 10 core tasks correct | all tasks correct | reading the prompt from nothing | decode, 10 core tasks, pooled |
+|---:|---:|---:|---:|---:|
+| 36-67K (only the task's own documents) | 9/10 | 9/10 | 11-22 s | 177 tok/s |
+| 228K | 8/10 | 8/10 | 101 s (2,270 tok/s) | 144 tok/s |
+| 505K | 9/10 | 13/14 | 323 s (1,560 tok/s) | 114 tok/s |
+| 938K | 9/10 | 15/17 | 885 s (1,060 tok/s) | 87 tok/s |
+
+- No sign that length hurts correctness, but with 10 tasks and one run each a difference of one or two tasks means nothing. One code task
+  failed at every size, including the short one; the other two misses came at one size only.
+- The 505K time is the sum of two stages (101 + 222 s). The 938K time was measured in one go.
+- Another question about the same documents usually starts after 0.3-4 s. Once, in 16 follow-ups at 938K, the cached prompt had been lost and
+  was read again (885 s). The cause is not known.
+- **Do not cap the output.** The first run allowed 16,384 output tokens, and one science task hit that limit at every size (8, 7, 8 and 8 of 10
+  correct). Rerun with all remaining context allowed, it was correct at every size, with 14,000-27,000 tokens. The table has the rerun. Without
+  `max_tokens` the server uses all the context that is left.
+- Accuracy against a reference (NLL) was only checked up to ~100K.
+
 ## What made decode faster
 
 1. **Weights in contiguous strips, scale and offset applied in the same pass** (`qat_rows.cpp`). Every matrix read runs at about 90 % of the
@@ -168,4 +191,4 @@ BLINE_DIR=/path/to/b-line MODELS_DIR=/path/to/models API_KEY_FILE=~/inference.ke
 The measured setup also sets `DRAFT_VOCAB`: an int32 file with all 202,048 token ids, most frequent first, counted on source code,
 documentation and the model's own output. Without it the full draft head is used (about 1 ms more per step).
 
-Limits: text only, one request at a time, up to 128K of context.
+Limits: text only, one request at a time. The script starts with 128K of context; `CTX` goes up to 1,048,576 (see [Long context](#long-context-256k-512k-1m)).
