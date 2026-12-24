@@ -1,10 +1,10 @@
-# Muse Glimmer 1.5 30B at 100K context on one Arc Pro B70 (B-Line + patches 0065-0068)
+# Muse Glimmer 1.5 30B at 100K context on one Arc Pro B70 (B-Line + patches 0065-0069)
 
 Goal: 150 tok/s decode at ~100K tokens of context without losing accuracy. **Result: 144.6 tok/s pooled. The goal was not met.**
 llama.cpp on the same tasks makes 58.2. Patches 0066 and 0067 (same day) are about prefill: a cold 100K prompt in 34.5-36 s instead
 of 60-64, see [Prefill](#prefill-patch-0066) and [Prefill, second round](#prefill-second-round-patch-0067). The decode numbers below were
 measured with 0065 alone; the later patches do not change decode speed. Patch 0068 fixes a tool-call problem and makes image input safe to
-use, see [Tool calls and images](#tool-calls-and-images-patch-0068). **Do not turn on `--vision` with 0065-0067 alone: the server can stop.**
+use, 0069 keeps the text behind an image cached, see [Tool calls and images](#tool-calls-and-images-patches-0068-0069). **Do not turn on `--vision` with 0065-0067 alone: the server can stop.**
 
 ![Decode and prefill speed against context, one Arc Pro B70](img/glimmer-speed-vs-context.png)
 
@@ -153,9 +153,9 @@ documents always come in the same order and the question last, so the core tasks
   `max_tokens` the server uses all the context that is left.
 - Accuracy against a reference (NLL) was only checked up to ~100K.
 
-## Tool calls and images (patch 0068)
+## Tool calls and images (patches 0068, 0069)
 
-Measured on 2026-12-24 with 0065-0068.
+Measured on 2026-12-24. The table is for 0065-0068; the results with 0069 are below it.
 
 **Tool calls.** The model sometimes writes `Read.Read` for a tool declared as `Read`. The engine then returned the call as text and an agent
 stopped. The fix is B-Line's own (`9dc436d`, issue #109), taken over for this base version.
@@ -180,8 +180,21 @@ memory). Set `VISION_DIR` in the serve script. Two bugs came up and are fixed:
 | ten graded text tasks at 103-126K, images on / off | 8/10 and 163.4 tok/s / 8/10 and 161.6 tok/s |
 | cold read of 103K tokens, images on / off | 36.1-36.2 s / 35.6-35.9 s |
 
-Limits: everything behind the first image is read again on every turn (32K tokens behind it: 9.9 s per turn), so put long documents in front of the
-image. Very small text can be misread: behind 9.5K tokens of documents, two letters of one 17 px code came back swapped, in both tries.
+**Text behind an image stays cached (patch 0069).** With 0068 alone, everything behind the first image was read again on every turn. 0069 is
+B-Line's own change from v1.5.4 (`01ec886`), taken over for this base version: images are named by a hash of their content. It replaces the
+workaround of 0068 for the second bug; the fix for the first one stays.
+
+| One run each | 0068 | 0069 |
+|---|---:|---:|
+| turn 2, one image and then 32K tokens of text, time to first token | 9.9 s | **0.18 s** |
+| same question again, one image and then 7K tokens, time to first token | 2.5 s | **0.31 s** |
+| cold read / decode, 103K tokens of text | 36.2 s / 144.9 tok/s | 36.2 s / 144.9 tok/s |
+
+It never answered from a wrong image: same-size images in a row, two images in one prompt, swapped order, a new image in turn 2, and all of
+the restart tests. At temperature 0, the answer behind a cached image was identical to the uncached one (2 of 2). 330 image requests: none
+failed. Live tool calls 12/12, the six images 6/6.
+
+Limit: very small text can be misread. Behind 9.5K tokens of documents, two letters of one 17 px code came back swapped, every time (always the same seed).
 
 ## What made decode faster
 
@@ -221,6 +234,7 @@ git apply ../b70-llm-notes/patches/0065-b-line-muse-glimmer-100k-decode.patch
 git apply ../b70-llm-notes/patches/0066-b-line-muse-glimmer-prefill.patch
 git apply ../b70-llm-notes/patches/0067-b-line-muse-glimmer-prefill-2.patch
 git apply ../b70-llm-notes/patches/0068-b-line-muse-glimmer-tools-and-images.patch
+git apply ../b70-llm-notes/patches/0069-b-line-muse-glimmer-image-cache.patch
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=icpx && cmake --build build --target bline-server
 # weights: codes from the official Q4_K GGUF, scales / offsets / norms from meta-models/Muse-Glimmer-1.5-30B-INT4, checked against it
 PYTHONPATH=llama.cpp/gguf-py python3 scripts/make-glimmer-pack.py $MODELS_DIR/qat-pack Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf

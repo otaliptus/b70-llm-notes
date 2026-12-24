@@ -1,0 +1,2231 @@
+diff --git a/include/xenithium/arch/muse/vision.hpp b/include/xenithium/arch/muse/vision.hpp
+index db7367d..eebdb1c 100644
+--- a/include/xenithium/arch/muse/vision.hpp
++++ b/include/xenithium/arch/muse/vision.hpp
+@@ -135,6 +135,7 @@ class MuseMediaHook final : public server::MediaHook {
+   int32_t image_end() const override { return store_.config().image_end_id; }
+   int64_t max_pixels() const override { return store_.max_pixels(); }
+   int32_t pad_token(int64_t) const override { return store_.config().image_token_id; }
++  std::string media_tag() const override { return "muse"; }
+ 
+  private:
+   MuseVisionStore &store_;
+diff --git a/include/xenithium/arch/nemochonk/vision.hpp b/include/xenithium/arch/nemochonk/vision.hpp
+index 3e424a4..2084f16 100644
+--- a/include/xenithium/arch/nemochonk/vision.hpp
++++ b/include/xenithium/arch/nemochonk/vision.hpp
+@@ -125,6 +125,7 @@ class PixtralMediaHook final : public server::MediaHook {
+   int32_t image_token() const override { return store_.config().image_token_id; }
+   int64_t max_pixels() const override { return store_.max_pixels(); }
+   int32_t pad_token(int64_t) const override { return store_.config().image_token_id; }
++  std::string media_tag() const override { return "pixtral"; }
+ 
+  private:
+   PixtralVisionStore &store_;
+diff --git a/include/xenithium/core/batch_engine.hpp b/include/xenithium/core/batch_engine.hpp
+index 03c6526..2bd141a 100644
+--- a/include/xenithium/core/batch_engine.hpp
++++ b/include/xenithium/core/batch_engine.hpp
+@@ -870,7 +870,8 @@ class BatchEngine final : public Engine {
+   // The prefix cache. place: a free slot for a prompt (positions [0, need) of pages), continuing the longest
+   // cached prefix when use_cache: returns the slot and sets start (prompt tokens already on it), or -1 (the pages are not
+   // free even after evicting parked sequences: nothing changed).
+-  int place(const std::vector<int32_t> &prompt, int64_t need, bool use_cache, int64_t &start, int tier);
++  int place(const std::vector<int32_t> &prompt, const std::vector<MediaSpan> &media_spans,
++            int64_t need, bool use_cache, int64_t &start, int tier);
+   // the smallest YaRN tier holding n tokens plus room to grow: the rest of max_tokens up to a quarter of the
+   // tier, and at least a page and the step's writes ahead (rem: the tokens it may still generate)
+   int tier_for(int64_t n, int64_t rem) const;
+@@ -881,6 +882,7 @@ class BatchEngine final : public Engine {
+   };
+   struct SlotCache {
+     std::vector<int32_t> hist;  // parked: the tokens behind the slot's state, and the one after them (pc_park)
++    std::vector<MediaSpan> media_spans;  // parked: content-hashed media spans within hist
+     int64_t live = -1;          // parked: the position its live state continues from (-1: none)
+     std::vector<Snap> snaps;    // ascending positions; valid while the slot holds its pages
+     uint64_t tick = 0;          // last use
+@@ -906,8 +908,8 @@ class BatchEngine final : public Engine {
+     int rank = -1;  // 2 a parked slot's live state, 1 its snapshot, 0 a running slot's snapshot
+     uint64_t rec = 0;  // src -2: the Tier-2 record's id (KvSpillIndex::Entry::id), what pc_tier2_in reloads by
+   };
+-  PcCand pc_find(const std::vector<int32_t> &T, int tier) const;
+-  Req *pc_leader(const std::vector<int32_t> &T, int tier, int64_t &cut) const;  // the running request T waits for (null: none)
++  PcCand pc_find(const std::vector<int32_t> &T, const std::vector<MediaSpan> &T_spans, int tier) const;
++  Req *pc_leader(const std::vector<int32_t> &T, const std::vector<MediaSpan> &T_spans, int tier, int64_t &cut) const;  // the running request T waits for (null: none)
+   bool pc_free_one(int current, bool mark);    // one snapshot out of the store (the least used slot's least useful); false: none
+   size_t pc_victim(const SlotCache &c) const;
+   bool pc_evict_lru(int keep_a, int keep_b);  // the least recently used parked slot holding pages; false: none
+@@ -956,13 +958,15 @@ class BatchEngine final : public Engine {
+   // The state a slot gives up goes to Tier-2: its newest snapshot's bytes and the KV page image below it, with the
+   // tokens behind them in spill_idx_. `hist` is the sequence's tokens (a parked entry's history, or for a preempted
+   // request its prompt and every token it emitted: what its next request will ask for).
+-  void pc_tier2_write(int slot, const std::vector<int32_t> &hist, bool save_idx = true);
++  void pc_tier2_write(int slot, const std::vector<int32_t> &hist, const std::vector<MediaSpan> &media_spans,
++                      bool save_idx = true);
+   // The record pc_find chose (c.rec, found again by its id: place() may have written other records since, which moves
+   // the index's positions) comes back onto dst (its pages reserved by the caller): the position it resumes from, always
+   // inside T. A record that left the index meanwhile is replaced by another one that continues T (spill_idx_.match), if
+   // any. false = none, or the bytes are gone (the cap took them, or a bad file): the index entry goes and the cold path
+   // is taken.
+-  bool pc_tier2_in(const PcCand &c, int dst, const std::vector<int32_t> &T, int tier, int64_t &start);
++  bool pc_tier2_in(const PcCand &c, int dst, const std::vector<int32_t> &T, const std::vector<MediaSpan> &T_spans,
++                   int tier, int64_t &start);
+   std::vector<Event> events_;
+   // Events handed to the sink before the iteration ends - a step's tokens before
+   // its drafter pass, a prompt's first token before its first drafts and the other requests' step. Only events that do
+diff --git a/include/xenithium/core/engine.hpp b/include/xenithium/core/engine.hpp
+index 06d8cc6..0adebca 100644
+--- a/include/xenithium/core/engine.hpp
++++ b/include/xenithium/core/engine.hpp
+@@ -21,6 +21,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "xenithium/core/media_span.hpp"
+ 
+ namespace xenithium::core {
+ 
+@@ -65,6 +66,9 @@ struct SamplingParams {
+   // Prefix cache: a prompt position worth a snapshot of the sequence state (the server sets it to
+   // where a chat request's generation prompt starts: the conversation's next turn shares everything before it). -1 = none.
+   int32_t prefix_mark = -1;
++  // Content-hashed media spans in the prompt (sorted, non-overlapping [pos, pos + count)).
++  // Enables prefix cache matching past identical images/video frames even when ephemeral virtual token ids change.
++  std::vector<MediaSpan> media_spans;
+   // The generation prompt ends inside the model's reasoning block, so the request's first output token is a reasoning
+   // token (a chat whose template was rendered with thinking on; the server knows from its chat format). Only
+   // BatchConfig::thinking_budget > 0 acts on it: the engine then closes the block for the request (Stats::thinking_cuts).
+diff --git a/include/xenithium/core/media_span.hpp b/include/xenithium/core/media_span.hpp
+new file mode 100644
+index 0000000..452b6c1
+--- /dev/null
++++ b/include/xenithium/core/media_span.hpp
+@@ -0,0 +1,440 @@
++// B-Line · content-hashed media spans for post-image / post-video KV prefix caching.
++//
++// Image and video tokens in a prompt carry ephemeral virtual ids (>= vocab) whose pool rows are
++// reused across requests. A MediaSpan pairs a contiguous prompt token range [pos, pos + count)
++// with a 128-bit FIPS 180-4 SHA-256 content digest of the decoded media bytes, dimensions, and
++// vision-model tag so BatchEngine::lcp2() and KvSpillIndex::continues() can safely match prefixes
++// past identical images without ever confusing two different images that reused the same virtual
++// token ids, and without ever resuming or snapshotting mid-image.
++//
++// Copyright 2026 nxtlvltech. Apache-2.0 (see LICENSE, NOTICE).
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <cstddef>
++#include <cstdlib>
++#include <cstring>
++#include <limits>
++#include <memory>
++#include <mutex>
++#include <string_view>
++#include <unordered_map>
++#include <vector>
++
++namespace xenithium::core {
++
++struct MediaHash128 {
++  uint64_t lo = 0;
++  uint64_t hi = 0;
++  bool operator==(const MediaHash128 &o) const { return lo == o.lo && hi == o.hi; }
++  bool operator!=(const MediaHash128 &o) const { return !(*this == o); }
++};
++
++struct MediaHash128Hasher {
++  size_t operator()(const MediaHash128 &h) const noexcept {
++    uint64_t x = h.lo ^ (h.hi * 0x9e3779b97f4a7c15ull + 0x517cc1b727220a95ull);
++    x ^= x >> 33;
++    x *= 0xff51afd7ed558ccdull;
++    x ^= x >> 33;
++    return static_cast<size_t>(x);
++  }
++};
++
++struct MediaSpan {
++  int64_t pos = 0;       // start token index in prompt (0-based, inclusive)
++  int32_t count = 0;     // number of prompt tokens in [pos, pos + count)
++  uint64_t hash_lo = 0;  // lower 64 bits of 128-bit SHA-256 content digest
++  uint64_t hash_hi = 0;  // upper 64 bits of 128-bit SHA-256 content digest
++  bool operator==(const MediaSpan &o) const {
++    return pos == o.pos && count == o.count && hash_lo == o.hash_lo && hash_hi == o.hash_hi;
++  }
++  bool operator!=(const MediaSpan &o) const { return !(*this == o); }
++};
++
++// Self-contained FIPS 180-4 SHA-256 for media content hashing (zero external dependencies).
++class MediaSha256 {
++ public:
++  MediaSha256() { reset(); }
++
++  void reset() {
++    h_[0] = 0x6a09e667u;
++    h_[1] = 0xbb67ae85u;
++    h_[2] = 0x3c6ef372u;
++    h_[3] = 0xa54ff53au;
++    h_[4] = 0x510e527fu;
++    h_[5] = 0x9b05688cu;
++    h_[6] = 0x1f83d9abu;
++    h_[7] = 0x5be0cd19u;
++    total_bytes_ = 0;
++    buf_len_ = 0;
++  }
++
++  void update(const void *data, size_t len) {
++    if (len == 0 || !data) return;
++    const auto *p = static_cast<const uint8_t *>(data);
++    total_bytes_ += static_cast<uint64_t>(len);
++    if (buf_len_ > 0) {
++      const size_t take = std::min(size_t{64} - buf_len_, len);
++      std::memcpy(buf_ + buf_len_, p, take);
++      buf_len_ += take;
++      p += take;
++      len -= take;
++      if (buf_len_ == 64) {
++        compress(buf_);
++        buf_len_ = 0;
++      }
++    }
++    while (len >= 64) {
++      compress(p);
++      p += 64;
++      len -= 64;
++    }
++    if (len > 0) {
++      std::memcpy(buf_, p, len);
++      buf_len_ = len;
++    }
++  }
++
++  void update_u64_le(uint64_t v) {
++    uint8_t b[8];
++    for (int i = 0; i < 8; ++i) b[i] = static_cast<uint8_t>((v >> (i * 8)) & 0xffu);
++    update(b, 8);
++  }
++
++  void update_i64_le(int64_t v) { update_u64_le(static_cast<uint64_t>(v)); }
++
++  void update_str(std::string_view s) {
++    update_u64_le(static_cast<uint64_t>(s.size()));
++    if (!s.empty()) update(s.data(), s.size());
++  }
++
++  void finish(uint8_t out[32]) {
++    const uint64_t total_bits = total_bytes_ * 8ull;
++    uint8_t pad[64] = {};
++    pad[0] = 0x80u;
++    const size_t pad_len = (buf_len_ < 56) ? (56 - buf_len_) : (120 - buf_len_);
++    update(pad, pad_len);
++    uint8_t len_be[8];
++    for (int i = 0; i < 8; ++i) len_be[i] = static_cast<uint8_t>((total_bits >> ((7 - i) * 8)) & 0xffu);
++    update(len_be, 8);
++    for (int i = 0; i < 8; ++i) {
++      out[i * 4 + 0] = static_cast<uint8_t>((h_[i] >> 24) & 0xffu);
++      out[i * 4 + 1] = static_cast<uint8_t>((h_[i] >> 16) & 0xffu);
++      out[i * 4 + 2] = static_cast<uint8_t>((h_[i] >> 8) & 0xffu);
++      out[i * 4 + 3] = static_cast<uint8_t>(h_[i] & 0xffu);
++    }
++  }
++
++  MediaHash128 finish_128() {
++    uint8_t d[32];
++    finish(d);
++    auto rd_be64 = [](const uint8_t *p) -> uint64_t {
++      return (uint64_t{p[0]} << 56) | (uint64_t{p[1]} << 48) | (uint64_t{p[2]} << 40) | (uint64_t{p[3]} << 32) |
++             (uint64_t{p[4]} << 24) | (uint64_t{p[5]} << 16) | (uint64_t{p[6]} << 8) | uint64_t{p[7]};
++    };
++    return MediaHash128{rd_be64(d + 8), rd_be64(d)};
++  }
++
++ private:
++  static inline uint32_t rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); }
++
++  void compress(const uint8_t blk[64]) {
++    static constexpr uint32_t K[64] = {
++        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
++        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
++        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
++        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
++        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
++        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
++        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
++        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
++    uint32_t w[64];
++    for (int i = 0; i < 16; ++i) {
++      w[i] = (uint32_t{blk[i * 4 + 0]} << 24) | (uint32_t{blk[i * 4 + 1]} << 16) |
++             (uint32_t{blk[i * 4 + 2]} << 8) | uint32_t{blk[i * 4 + 3]};
++    }
++    for (int i = 16; i < 64; ++i) {
++      const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
++      const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
++      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
++    }
++    uint32_t a = h_[0], b = h_[1], c = h_[2], d = h_[3], e = h_[4], f = h_[5], g = h_[6], h = h_[7];
++    for (int i = 0; i < 64; ++i) {
++      const uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
++      const uint32_t ch = (e & f) ^ ((~e) & g);
++      const uint32_t t1 = h + S1 + ch + K[i] + w[i];
++      const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
++      const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
++      const uint32_t t2 = S0 + maj;
++      h = g;
++      g = f;
++      f = e;
++      e = d + t1;
++      d = c;
++      c = b;
++      b = a;
++      a = t1 + t2;
++    }
++    h_[0] += a;
++    h_[1] += b;
++    h_[2] += c;
++    h_[3] += d;
++    h_[4] += e;
++    h_[5] += f;
++    h_[6] += g;
++    h_[7] += h;
++  }
++
++  uint32_t h_[8] = {};
++  uint64_t total_bytes_ = 0;
++  uint8_t buf_[64] = {};
++  size_t buf_len_ = 0;
++};
++
++// 128-bit SHA-256 content digest for a decoded RGB image + dimensions + vision model/config tag.
++inline MediaHash128 media_image_hash_128(const uint8_t *rgb, size_t nbytes, int w, int h,
++                                         std::string_view vision_tag, int64_t max_pixels) {
++  MediaSha256 s;
++  s.update_str("bline-img-v1");
++  s.update_str(vision_tag);
++  s.update_i64_le(max_pixels);
++  s.update_i64_le(w);
++  s.update_i64_le(h);
++  s.update_u64_le(static_cast<uint64_t>(nbytes));
++  if (nbytes > 0 && rgb) s.update(rgb, nbytes);
++  return s.finish_128();
++}
++
++// 128-bit SHA-256 content digest for a video temporal frame + timestamp + vision model/config tag.
++inline MediaHash128 media_video_frame_hash_128(const uint8_t *video_bytes, size_t nbytes, size_t frame_idx,
++                                               std::string_view stamp, std::string_view vision_tag,
++                                               int64_t max_pixels) {
++  MediaSha256 s;
++  s.update_str("bline-vid-v1");
++  s.update_str(vision_tag);
++  s.update_i64_le(max_pixels);
++  s.update_u64_le(static_cast<uint64_t>(frame_idx));
++  s.update_str(stamp);
++  s.update_u64_le(static_cast<uint64_t>(nbytes));
++  if (nbytes > 0 && video_bytes) s.update(video_bytes, nbytes);
++  return s.finish_128();
++}
++
++// True iff spans are strictly sorted, non-overlapping, have positive counts, and lie within [0, seq_len].
++inline bool media_spans_valid(const std::vector<MediaSpan> &spans, int64_t seq_len) {
++  if (seq_len < 0) return false;
++  int64_t prev_end = 0;
++  for (const MediaSpan &s : spans) {
++    if (s.pos < prev_end || s.count <= 0) return false;
++    if (s.pos > seq_len - static_cast<int64_t>(s.count)) return false;
++    prev_end = s.pos + static_cast<int64_t>(s.count);
++  }
++  return true;
++}
++
++// True iff `pos` falls strictly inside any span (s.pos < pos < s.pos + s.count).
++// Exact boundaries pos == s.pos (right before media) and pos == s.pos + s.count (right after) are safe.
++inline bool pos_inside_media_span(const std::vector<MediaSpan> &spans, int64_t pos) {
++  for (const MediaSpan &s : spans) {
++    if (s.count <= 0) continue;
++    if (pos > s.pos && pos - s.pos < static_cast<int64_t>(s.count)) return true;
++  }
++  return false;
++}
++
++// If `pos` falls strictly inside any media span [s.pos, s.pos + s.count), clamps it back to s.pos.
++inline int64_t clamp_before_media_span(const std::vector<MediaSpan> &spans, int64_t pos) {
++  int64_t out = pos;
++  for (const MediaSpan &s : spans) {
++    if (s.count <= 0) continue;
++    if (pos > s.pos && pos - s.pos < static_cast<int64_t>(s.count)) out = std::min(out, s.pos);
++  }
++  return out;
++}
++
++// Keeps only whole, valid spans that lie completely within [0, limit]. Partial spans are dropped.
++inline std::vector<MediaSpan> clip_media_spans(const std::vector<MediaSpan> &spans, int64_t limit) {
++  std::vector<MediaSpan> out;
++  if (limit <= 0 || spans.empty()) return out;
++  int64_t prev_end = 0;
++  for (const MediaSpan &s : spans) {
++    if (s.pos < prev_end || s.count <= 0) return {};  // malformed input -> conservative empty
++    if (s.pos > limit - static_cast<int64_t>(s.count)) break;
++    out.push_back(s);
++    prev_end = s.pos + static_cast<int64_t>(s.count);
++  }
++  return out;
++}
++
++// True iff every virtual token (>= vocab) in seq[0, limit) is covered by a valid MediaSpan in `spans`.
++inline bool media_spans_cover_virtual(const std::vector<int32_t> &seq, int64_t limit,
++                                      const std::vector<MediaSpan> &spans, int64_t vocab) {
++  if (limit <= 0) return true;
++  if (limit > static_cast<int64_t>(seq.size())) return false;
++  if (!media_spans_valid(spans, limit)) {
++    for (int64_t i = 0; i < limit; ++i)
++      if (seq[static_cast<size_t>(i)] >= vocab) return false;
++    return true;
++  }
++  size_t si = 0;
++  for (int64_t i = 0; i < limit; ++i) {
++    while (si < spans.size() && spans[si].pos + static_cast<int64_t>(spans[si].count) <= i) ++si;
++    const bool in_span = (si < spans.size() && i >= spans[si].pos && i < spans[si].pos + static_cast<int64_t>(spans[si].count));
++    if (!in_span && seq[static_cast<size_t>(i)] >= vocab) return false;
++  }
++  return true;
++}
++
++// Content-hashed longest common prefix of `a` and `b1 ++ b2`.
++//
++// Text tokens (< vocab) outside any MediaSpan match by exact token id.
++// Virtual tokens (>= vocab) outside any MediaSpan NEVER match (conservative legacy behavior).
++// Media spans match ONLY as atomic whole spans with identical (pos, count, hash_lo, hash_hi),
++// matching structural (< vocab) tokens inside the span (e.g. Pixtral [IMG_BREAK]/[IMG_END]),
++// and matching virtual-vs-text positions at every relative offset inside the span.
++// Never returns a prefix length strictly inside a MediaSpan.
++inline int64_t media_lcp2(const std::vector<int32_t> &a, const std::vector<MediaSpan> &a_spans,
++                          const int32_t *b1, size_t n1, const std::vector<int32_t> &b2,
++                          const std::vector<MediaSpan> &b_spans, int64_t vocab) {
++  const size_t nb = n1 + b2.size();
++  const size_t n = std::min(a.size(), nb);
++  static const std::vector<MediaSpan> kEmpty;
++  const std::vector<MediaSpan> &as = media_spans_valid(a_spans, static_cast<int64_t>(a.size())) ? a_spans : kEmpty;
++  const std::vector<MediaSpan> &bs = media_spans_valid(b_spans, static_cast<int64_t>(n1)) ? b_spans : kEmpty;
++
++  auto b_at = [&](size_t idx) -> int32_t { return idx < n1 ? b1[idx] : b2[idx - n1]; };
++
++  size_t i = 0, ia = 0, ib = 0;
++  while (i < n) {
++    const int64_t pos = static_cast<int64_t>(i);
++    while (ia < as.size() && as[ia].pos + static_cast<int64_t>(as[ia].count) <= pos) ++ia;
++    while (ib < bs.size() && bs[ib].pos + static_cast<int64_t>(bs[ib].count) <= pos) ++ib;
++    const bool in_a = (ia < as.size() && pos >= as[ia].pos && pos < as[ia].pos + static_cast<int64_t>(as[ia].count));
++    const bool in_b = (ib < bs.size() && pos >= bs[ib].pos && pos < bs[ib].pos + static_cast<int64_t>(bs[ib].count));
++    if (!in_a && !in_b) {
++      const int32_t ta = a[i];
++      const int32_t tb = b_at(i);
++      if (ta >= vocab || tb >= vocab || ta != tb) break;
++      ++i;
++      continue;
++    }
++    if (in_a != in_b) break;
++    const MediaSpan &sa = as[ia];
++    const MediaSpan &sb = bs[ib];
++    if (pos != sa.pos || sa != sb) break;
++    const size_t span_end = i + static_cast<size_t>(sa.count);
++    if (span_end > n) break;  // never partially match a truncated image span
++    bool ok = true;
++    for (size_t k = i; k < span_end; ++k) {
++      const int32_t ta = a[k];
++      const int32_t tb = b_at(k);
++      const bool va = (ta >= vocab);
++      const bool vb = (tb >= vocab);
++      if (va != vb) {
++        ok = false;
++        break;
++      }
++      if (!va && ta != tb) {
++        ok = false;
++        break;
++      }
++    }
++    if (!ok) break;
++    i = span_end;
++  }
++  return static_cast<int64_t>(i);
++}
++
++// Default host-RAM cap for per-VisionStore ViT embedding LRU caches (XEN_VISION_EMB_CACHE_MB, default 128 MiB, 0 = off).
++inline size_t media_emb_cache_default_bytes() {
++  constexpr size_t kDefaultMb = 128;
++  constexpr size_t kMaxMb = 4096;
++  const char *v = std::getenv("XEN_VISION_EMB_CACHE_MB");
++  if (!v || !*v) return kDefaultMb * 1024ull * 1024ull;
++  char *end = nullptr;
++  const long long mb = std::strtoll(v, &end, 10);
++  if (end == v || *end != '\0' || mb < 0) return kDefaultMb * 1024ull * 1024ull;
++  const size_t clamped = static_cast<size_t>(std::min<long long>(mb, static_cast<long long>(kMaxMb)));
++  return clamped * 1024ull * 1024ull;
++}
++
++// Bounded thread-safe LRU cache mapping 128-bit image content digests -> immutable encoded vision embeddings.
++// Lets multi-turn chats skip redundant ViT encoding when the same image recurs across turns.
++template <class T>
++class MediaEmbLruCache {
++ public:
++  explicit MediaEmbLruCache(size_t max_bytes = media_emb_cache_default_bytes()) : max_bytes_(max_bytes) {}
++
++  std::shared_ptr<const T> get(MediaHash128 key) {
++    if (max_bytes_ == 0) return nullptr;
++    std::lock_guard<std::mutex> lk(mu_);
++    auto it = map_.find(key);
++    if (it == map_.end()) {
++      ++misses_;
++      return nullptr;
++    }
++    it->second.tick = ++tick_;
++    ++hits_;
++    return it->second.val;
++  }
++
++  void put(MediaHash128 key, std::shared_ptr<const T> val, size_t entry_bytes) {
++    if (max_bytes_ == 0 || !val || entry_bytes == 0 || entry_bytes > max_bytes_) return;
++    std::lock_guard<std::mutex> lk(mu_);
++    auto it = map_.find(key);
++    if (it != map_.end()) {
++      cur_bytes_ -= it->second.bytes;
++      it->second.val = std::move(val);
++      it->second.bytes = entry_bytes;
++      it->second.tick = ++tick_;
++      cur_bytes_ += entry_bytes;
++    } else {
++      map_.emplace(key, Slot{std::move(val), entry_bytes, ++tick_});
++      cur_bytes_ += entry_bytes;
++    }
++    while (cur_bytes_ > max_bytes_ && map_.size() > 1) {
++      auto victim = map_.end();
++      for (auto e = map_.begin(); e != map_.end(); ++e) {
++        if (e->first == key) continue;
++        if (victim == map_.end() || e->second.tick < victim->second.tick) victim = e;
++      }
++      if (victim == map_.end()) break;
++      cur_bytes_ -= victim->second.bytes;
++      map_.erase(victim);
++    }
++  }
++
++  uint64_t hits() const {
++    std::lock_guard<std::mutex> lk(mu_);
++    return hits_;
++  }
++  uint64_t misses() const {
++    std::lock_guard<std::mutex> lk(mu_);
++    return misses_;
++  }
++  size_t size() const {
++    std::lock_guard<std::mutex> lk(mu_);
++    return map_.size();
++  }
++  size_t bytes() const {
++    std::lock_guard<std::mutex> lk(mu_);
++    return cur_bytes_;
++  }
++
++ private:
++  struct Slot {
++    std::shared_ptr<const T> val;
++    size_t bytes = 0;
++    uint64_t tick = 0;
++  };
++  size_t max_bytes_ = 0;
++  mutable std::mutex mu_;
++  std::unordered_map<MediaHash128, Slot, MediaHash128Hasher> map_;
++  size_t cur_bytes_ = 0;
++  uint64_t tick_ = 0;
++  uint64_t hits_ = 0;
++  uint64_t misses_ = 0;
++};
++
++}  // namespace xenithium::core
+diff --git a/include/xenithium/model/kv_spill.hpp b/include/xenithium/model/kv_spill.hpp
+index 4fece01..750825c 100644
+--- a/include/xenithium/model/kv_spill.hpp
++++ b/include/xenithium/model/kv_spill.hpp
+@@ -60,8 +60,10 @@
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <utility>
++#include <limits>
+ #include <vector>
+ 
++#include "xenithium/core/media_span.hpp"
+ #include "xenithium/util/env.hpp"
+ 
+ namespace xenithium::model {
+@@ -485,6 +487,7 @@ class KvSpillIndex {
+  public:
+   struct Entry {
+     std::vector<int32_t> hist;  // the tokens behind the state (the parked sequence's prompt and its reply)
++    std::vector<core::MediaSpan> media_spans;  // content-hashed media spans within [0, pos)
+     int64_t pos = 0;            // the position a new request continues from
+     int tier = -1;              // the sequence's YaRN tier (a prefix is only reused in its own tier)
+     uint64_t kv_key = 0;        // the slot's KV page image on disk (0: the slot kept its pages)
+@@ -545,12 +548,20 @@ class KvSpillIndex {
+   }
+ 
+   // Whether a request with prompt T may continue from record e (match()'s rule for one record): its tier, e.pos >=
+-  // min_tokens, e.pos < |T| (one token is left, whose row gives the first output) and T's first e.pos tokens are the
+-  // tokens behind the state.
+-  static bool continues(const Entry &e, const std::vector<int32_t> &T, int tier, int64_t min_tokens) {
++  // min_tokens, e.pos < |T| (one token is left, whose row gives the first output) and T's first e.pos tokens match the
++  // tokens behind the state (including content-hashed media spans when present, never splitting mid-image).
++  static bool continues(const Entry &e, const std::vector<int32_t> &T, int tier, int64_t min_tokens,
++                        int64_t vocab, const std::vector<core::MediaSpan> &T_spans) {
+     if (tier >= 0 && e.tier != tier) return false;
+     if (e.pos < min_tokens || e.pos >= static_cast<int64_t>(T.size()) || e.pos > static_cast<int64_t>(e.hist.size())) return false;
+-    return std::equal(T.begin(), T.begin() + static_cast<std::ptrdiff_t>(e.pos), e.hist.begin());
++    if (core::pos_inside_media_span(T_spans, e.pos) || core::pos_inside_media_span(e.media_spans, e.pos)) return false;
++    static const std::vector<int32_t> kEmpty;
++    return core::media_lcp2(T, T_spans, e.hist.data(), e.hist.size(), kEmpty, e.media_spans, vocab) >= e.pos;
++  }
++
++  static bool continues(const Entry &e, const std::vector<int32_t> &T, int tier, int64_t min_tokens) {
++    static const std::vector<core::MediaSpan> kEmptySpans;
++    return continues(e, T, tier, min_tokens, std::numeric_limits<int64_t>::max(), kEmptySpans);
+   }
+ 
+   // The record to continue T from: one whose state stands at a position the prompt agrees with (its first e.pos tokens
+@@ -558,22 +569,36 @@ class KvSpillIndex {
+   // such record wins; a tie goes to the most recently used. -1 = none.
+   // A record whose position the prompt diverges from is not usable at a shorter position: the state on disk is the one
+   // at e.pos, not one at an earlier row of it.
+-  int match(const std::vector<int32_t> &T, int tier, int64_t min_tokens) const {
++  int match(const std::vector<int32_t> &T, int tier, int64_t min_tokens,
++            int64_t vocab, const std::vector<core::MediaSpan> &T_spans) const {
+     int best = -1;
+     int64_t best_r = 0;
+     uint64_t best_tick = 0;
+     for (size_t i = 0; i < ent_.size(); ++i) {
+       const Entry &e = ent_[i];
+-      if (!continues(e, T, tier, min_tokens)) continue;  // another tier, too short, or the prompt diverges before e.pos
++      if (!continues(e, T, tier, min_tokens, vocab, T_spans)) continue;  // another tier, too short, or diverges before e.pos
+       if (best < 0 || e.pos > best_r || (e.pos == best_r && e.tick > best_tick)) best = static_cast<int>(i), best_r = e.pos, best_tick = e.tick;
+     }
+     return best;
+   }
+ 
+-  // Already on disk: the same tokens behind the same position (an eviction of a slot whose record was written earlier).
+-  bool holds(const std::vector<int32_t> &hist, int64_t pos) const {
+-    for (const Entry &e : ent_)
+-      if (e.pos == pos && e.hist == hist) return true;
++  int match(const std::vector<int32_t> &T, int tier, int64_t min_tokens) const {
++    static const std::vector<core::MediaSpan> kEmptySpans;
++    return match(T, tier, min_tokens, std::numeric_limits<int64_t>::max(), kEmptySpans);
++  }
++
++  // Already on disk: the same tokens (and media content hashes) behind the same position.
++  bool holds(const std::vector<int32_t> &hist, int64_t pos,
++             const std::vector<core::MediaSpan> &media_spans = {},
++             int64_t vocab = std::numeric_limits<int64_t>::max()) const {
++    if (pos < 0 || pos > static_cast<int64_t>(hist.size())) return false;
++    const std::vector<core::MediaSpan> clipped = core::clip_media_spans(media_spans, pos);
++    static const std::vector<int32_t> kEmpty;
++    for (const Entry &e : ent_) {
++      if (e.pos != pos || e.hist.size() < static_cast<size_t>(pos)) continue;
++      if (core::clip_media_spans(e.media_spans, pos) != clipped) continue;
++      if (core::media_lcp2(hist, clipped, e.hist.data(), e.hist.size(), kEmpty, e.media_spans, vocab) >= pos) return true;
++    }
+     return false;
+   }
+ 
+@@ -615,8 +640,12 @@ class KvSpillIndex {
+   // flusher thread) and write_index_file() writes it: tmp + fsync + rename + directory fsync.
+   std::vector<uint8_t> serialize_index(uint64_t model_tag) const {
+     std::vector<uint8_t> buf;
++    bool has_media = false;
+     size_t need = 32;
+-    for (const Entry &e : ent_) need += 72 + e.hist.size() * sizeof(int32_t);
++    for (const Entry &e : ent_) {
++      if (!e.media_spans.empty()) has_media = true;
++      need += 80 + e.hist.size() * sizeof(int32_t) + e.media_spans.size() * 28;
++    }
+     buf.reserve(need + 4);
+     auto push = [&](const void *p, size_t n) {
+       const auto *b = static_cast<const uint8_t *>(p);
+@@ -628,7 +657,7 @@ class KvSpillIndex {
+     auto push_i32 = [&](int32_t v) { push(&v, sizeof(v)); };
+ 
+     const uint32_t magic = 0x58534958u;  // "XSIX"
+-    const uint32_t ver = 1;
++    const uint32_t ver = has_media ? 2u : 1u;
+     push_u32(magic);
+     push_u32(ver);
+     push_u64(model_tag);
+@@ -643,6 +672,15 @@ class KvSpillIndex {
+       push_u64(e.tick);
+       push_u64(static_cast<uint64_t>(e.hist.size()));
+       if (!e.hist.empty()) push(e.hist.data(), e.hist.size() * sizeof(int32_t));
++      if (ver >= 2u) {
++        push_u64(static_cast<uint64_t>(e.media_spans.size()));
++        for (const core::MediaSpan &ms : e.media_spans) {
++          push_i64(ms.pos);
++          push_i32(ms.count);
++          push_u64(ms.hash_lo);
++          push_u64(ms.hash_hi);
++        }
++      }
+     }
+     return buf;
+   }
+@@ -782,7 +820,7 @@ class KvSpillIndex {
+     uint32_t magic = 0, ver = 0;
+     uint64_t tag = 0, count = 0;
+     if (!pull(&magic, 4) || !pull(&ver, 4) || !pull(&tag, 8) || !pull(&count, 8)) return LoadResult::kCorrupt;
+-    if (magic != 0x58534958u || ver != 1) return LoadResult::kCorrupt;
++    if (magic != 0x58534958u || (ver != 1u && ver != 2u)) return LoadResult::kCorrupt;
+ 
+     uint32_t want_crc = 0;
+     std::memcpy(&want_crc, buf.data() + buf.size() - 4, 4);
+@@ -803,6 +841,17 @@ class KvSpillIndex {
+       e.tier = tier;
+       e.hist.resize(static_cast<size_t>(hlen));
+       if (hlen > 0 && !pull(e.hist.data(), static_cast<size_t>(hlen) * sizeof(int32_t))) return LoadResult::kCorrupt;
++      if (ver >= 2u) {
++        uint64_t n_spans = 0;
++        if (!pull(&n_spans, 8) || n_spans > 65536u) return LoadResult::kCorrupt;
++        e.media_spans.resize(static_cast<size_t>(n_spans));
++        for (uint64_t s = 0; s < n_spans; ++s) {
++          core::MediaSpan &ms = e.media_spans[static_cast<size_t>(s)];
++          if (!pull(&ms.pos, 8) || !pull(&ms.count, 4) || !pull(&ms.hash_lo, 8) || !pull(&ms.hash_hi, 8))
++            return LoadResult::kCorrupt;
++        }
++        if (!core::media_spans_valid(e.media_spans, static_cast<int64_t>(e.hist.size()))) return LoadResult::kCorrupt;
++      }
+       total_bytes += e.bytes;
+       if (e.tick > max_tick) max_tick = e.tick;
+       e.id = ++id_;  // ids are this index's own, not part of the file
+diff --git a/include/xenithium/server/server.hpp b/include/xenithium/server/server.hpp
+index 50ff11e..70144ad 100644
+--- a/include/xenithium/server/server.hpp
++++ b/include/xenithium/server/server.hpp
+@@ -93,6 +93,8 @@ class MediaHook {
+   virtual int32_t vision_end() const { return -1; }
+   // The pad token shown at a virtual id (image or video): prompt logprobs, penalties.
+   virtual int32_t pad_token(int64_t id) const { (void)id; return image_token(); }
++  // Short identifier for the active vision encoder / config (mixed into media content hashes).
++  virtual std::string media_tag() const { return {}; }
+ };
+ 
+ // A card the model runs on, as GET /v1/models reports it (benchmarks record what they measured on).
+diff --git a/src/arch/muse/vision.cpp b/src/arch/muse/vision.cpp
+index 561ad37..3a1e501 100644
+--- a/src/arch/muse/vision.cpp
++++ b/src/arch/muse/vision.cpp
+@@ -1,6 +1,7 @@
+ // Xenithium · muse arch: Muse-Glimmer-1.5-30B Vision Encoder (GPU + zero-VRAM CPU offload),
+ // host-RAM VisionStore, and OpenAI / Anthropic MediaHook.
+ #include "xenithium/arch/muse/vision.hpp"
++#include "xenithium/core/media_span.hpp"
+ 
+ #include <sycl/sycl.hpp>
+ 
+@@ -1079,6 +1080,11 @@ bool MuseVisionEncoder::encode_image(const util::Image &img, int64_t max_pixels,
+ // ---- MuseVisionStore (Host-RAM ring, 0.00 GiB GPU VRAM) -------------------------------------------------------------
+ 
+ struct MuseVisionStore::AllocState {
++  struct CachedEmb {
++    std::vector<uint16_t> emb;
++    int n_merged = 0;
++  };
++  core::MediaEmbLruCache<CachedEmb> emb_cache;
+   std::mutex mu;
+   std::condition_variable cv;
+   int64_t cap = 0;
+@@ -1146,13 +1152,27 @@ MuseVisionStore::MuseVisionStore(std::unique_ptr<MuseVisionEncoder> enc, int64_t
+ MuseVisionStore::~MuseVisionStore() = default;
+ 
+ bool MuseVisionStore::add_image(const util::Image &img, server::MediaHook::Tokens &out, int &status, std::string &err, uint64_t owner) {
+-  std::vector<uint16_t> emb;
+-  int n_merged = 0;
++  const core::MediaHash128 h = core::media_image_hash_128(
++      img.rgb.data(), img.rgb.size(), img.w, img.h, "muse-emb-v1", max_pixels_);
++  std::shared_ptr<const AllocState::CachedEmb> cached = alloc_->emb_cache.get(h);
++  const bool cache_hit = (cached != nullptr);
+   double ms = 0.0;
+-  if (!enc_->encode_image(img, max_pixels_, emb, n_merged, ms, err)) {
+-    status = 400;
+-    return false;
++  if (!cached) {
++    auto fresh = std::make_shared<AllocState::CachedEmb>();
++    if (!enc_->encode_image(img, max_pixels_, fresh->emb, fresh->n_merged, ms, err)) {
++      status = 400;
++      return false;
++    }
++    if (fresh->n_merged <= 0 || fresh->n_merged > cap_rows_) {
++      status = 400;
++      err = "image produces " + std::to_string(fresh->n_merged) + " tokens, exceeding vision store capacity " + std::to_string(cap_rows_);
++      return false;
++    }
++    const size_t entry_bytes = fresh->emb.size() * sizeof(uint16_t);
++    alloc_->emb_cache.put(h, fresh, entry_bytes);
++    cached = std::move(fresh);
+   }
++  const int n_merged = cached->n_merged;
+   if (n_merged <= 0 || n_merged > cap_rows_) {
+     status = 400;
+     err = "image produces " + std::to_string(n_merged) + " tokens, exceeding vision store capacity " + std::to_string(cap_rows_);
+@@ -1177,15 +1197,20 @@ bool MuseVisionStore::add_image(const util::Image &img, server::MediaHook::Token
+     return false;
+   }
+ 
+-  std::memcpy(pool_.data() + static_cast<size_t>(base_row) * text_hidden_, emb.data(), emb.size() * sizeof(uint16_t));
++  std::memcpy(pool_.data() + static_cast<size_t>(base_row) * text_hidden_, cached->emb.data(),
++              cached->emb.size() * sizeof(uint16_t));
+   auto st = alloc_;
+   out.lease = std::shared_ptr<void>(nullptr, [st, base_row, n_merged, owner](void *) {
+     st->release(base_row, n_merged, owner);
+   });
+   out.base = vocab_ + base_row;
+   out.count = n_merged;
+-  std::fprintf(stderr, "muse vision: encoded %dx%d -> %d tokens in %.1f ms (%s)\n", img.w, img.h, n_merged, ms,
+-               enc_->stats().cpu_offload ? "CPU offload" : "GPU card 0");
++  if (cache_hit) {
++    std::fprintf(stderr, "muse vision: cache hit %dx%d -> %d tokens (0.0 ms, ViT skipped)\n", img.w, img.h, n_merged);
++  } else {
++    std::fprintf(stderr, "muse vision: encoded %dx%d -> %d tokens in %.1f ms (%s)\n", img.w, img.h, n_merged, ms,
++                 enc_->stats().cpu_offload ? "CPU offload" : "GPU card 0");
++  }
+   return true;
+ }
+ 
+diff --git a/src/arch/nemochonk/vision.cpp b/src/arch/nemochonk/vision.cpp
+index 47adaf2..2756645 100644
+--- a/src/arch/nemochonk/vision.cpp
++++ b/src/arch/nemochonk/vision.cpp
+@@ -1,6 +1,7 @@
+ // Xenithium · nemochonk arch: 30-layer Pixtral Vision Tower + Mistral3 2x2 PatchMerger + Adapter
+ // Supports --vision 1 (Card-0 GPU only) and --vision-cpu 1 (zero-VRAM host CPU offload).
+ #include "xenithium/arch/nemochonk/vision.hpp"
++#include "xenithium/core/media_span.hpp"
+ 
+ #include <sycl/sycl.hpp>
+ 
+@@ -923,6 +924,12 @@ bool PixtralVisionEncoder::encode_image(const util::Image &img, int64_t max_pixe
+ // ---- PixtralVisionStore (Host-RAM embedding pool, 0 GPU VRAM) -------------------------------------------------------
+ 
+ struct PixtralVisionStore::AllocState {
++  struct CachedEmb {
++    std::vector<uint16_t> emb;
++    int ht = 0;
++    int wt = 0;
++  };
++  core::MediaEmbLruCache<CachedEmb> emb_cache;
+   std::mutex mu;
+   std::condition_variable cv;
+   int64_t cap = 0;
+@@ -992,13 +999,27 @@ PixtralVisionStore::~PixtralVisionStore() = default;
+ 
+ bool PixtralVisionStore::add_image(const util::Image &img, server::MediaHook::Tokens &out,
+                                    int &status, std::string &err, uint64_t owner) {
+-  std::vector<uint16_t> emb;
+-  int ht = 0, wt = 0;
++  const core::MediaHash128 h = core::media_image_hash_128(
++      img.rgb.data(), img.rgb.size(), img.w, img.h, "pixtral-emb-v1", max_pixels_);
++  std::shared_ptr<const AllocState::CachedEmb> cached = alloc_->emb_cache.get(h);
++  const bool cache_hit = (cached != nullptr);
+   double ms = 0.0;
+-  if (!enc_->encode_image(img, max_pixels_, emb, ht, wt, ms, err)) {
+-    status = 400;
+-    return false;
++  if (!cached) {
++    auto fresh = std::make_shared<AllocState::CachedEmb>();
++    if (!enc_->encode_image(img, max_pixels_, fresh->emb, fresh->ht, fresh->wt, ms, err)) {
++      status = 400;
++      return false;
++    }
++    const int nm = fresh->ht * fresh->wt;
++    if (nm <= 0 || nm > cap_rows_) {
++      status = 400;
++      err = "image produces " + std::to_string(nm) + " tokens, exceeding vision store capacity " + std::to_string(cap_rows_);
++      return false;
++    }
++    alloc_->emb_cache.put(h, fresh, fresh->emb.size() * sizeof(uint16_t));
++    cached = std::move(fresh);
+   }
++  const int ht = cached->ht, wt = cached->wt;
+   const int n_merged = ht * wt;
+   if (n_merged <= 0 || n_merged > cap_rows_) {
+     status = 400;
+@@ -1024,7 +1045,8 @@ bool PixtralVisionStore::add_image(const util::Image &img, server::MediaHook::To
+     return false;
+   }
+ 
+-  std::memcpy(pool_.data() + static_cast<size_t>(base_row) * text_hidden_, emb.data(), emb.size() * sizeof(uint16_t));
++  std::memcpy(pool_.data() + static_cast<size_t>(base_row) * text_hidden_, cached->emb.data(),
++              cached->emb.size() * sizeof(uint16_t));
+   auto st = alloc_;
+   out.lease = std::shared_ptr<void>(nullptr, [st, base_row, n_merged, owner](void *) {
+     st->release(base_row, n_merged, owner);
+@@ -1043,9 +1065,14 @@ bool PixtralVisionStore::add_image(const util::Image &img, server::MediaHook::To
+     out.explicit_ids.push_back((r + 1 < ht) ? c.image_break_id : c.image_end_id);
+   }
+ 
+-  std::fprintf(stderr, "nemochonk vision: encoded %dx%d -> %dx%d (%d img + %d breaks/end) in %.1f ms (%s)\n",
+-               img.w, img.h, ht, wt, n_merged, ht, ms,
+-               enc_->stats().cpu_offload ? "CPU offload" : "GPU card 0");
++  if (cache_hit) {
++    std::fprintf(stderr, "nemochonk vision: cache hit %dx%d -> %dx%d (%d img + %d breaks/end, 0.0 ms, ViT skipped)\n",
++                 img.w, img.h, ht, wt, n_merged, ht);
++  } else {
++    std::fprintf(stderr, "nemochonk vision: encoded %dx%d -> %dx%d (%d img + %d breaks/end) in %.1f ms (%s)\n",
++                 img.w, img.h, ht, wt, n_merged, ht, ms,
++                 enc_->stats().cpu_offload ? "CPU offload" : "GPU card 0");
++  }
+   return true;
+ }
+ 
+diff --git a/src/core/batch_engine.cpp b/src/core/batch_engine.cpp
+index 6d2ce99..68255df 100644
+--- a/src/core/batch_engine.cpp
++++ b/src/core/batch_engine.cpp
+@@ -197,7 +197,7 @@ BatchEngine::~BatchEngine() {
+       const SlotCache &sc = pc_[static_cast<size_t>(s)];
+       if (!sc.hist.empty() && !sc.snaps.empty()) {
+         const size_t n0 = spill_idx_.size();
+-        pc_tier2_write(s, sc.hist, /*save_idx=*/false);
++        pc_tier2_write(s, sc.hist, sc.media_spans, /*save_idx=*/false);
+         if (spill_idx_.size() > n0) ++flushed;
+       }
+     }
+@@ -1882,7 +1882,7 @@ void BatchEngine::preempt_now(size_t i) {
+     hist.reserve(static_cast<size_t>(r.prompt_len) + r.out.size());
+     hist.insert(hist.end(), r.prompt.begin(), r.prompt.begin() + static_cast<std::ptrdiff_t>(r.prompt_len));
+     hist.insert(hist.end(), r.out.begin(), r.out.end());
+-    pc_tier2_write(r.slot, hist);  // its KV pages and its newest snapshot go to NVMe before the pages go back
++    pc_tier2_write(r.slot, hist, r.params.media_spans);  // its KV pages and its newest snapshot go to NVMe before the pages go back
+   }
+   m_.kv_release(r.slot);
+   if (pc_on_) pc_free_snaps(r.slot);  // its pages are gone, and every snapshot over them
+@@ -1982,15 +1982,11 @@ std::vector<size_t> BatchEngine::kv_ensure(const std::vector<size_t> &cand0, std
+ // gives the first output) and, for a model with a drafter (prefix_strict), T[R] == hist[R] too.
+ 
+ namespace {
+-// the length of the common prefix of a and the concatenation b1 ++ b2
+-int64_t lcp2(const std::vector<int32_t> &a, const int32_t *b1, size_t n1, const std::vector<int32_t> &b2, int64_t vocab) {
+-  const size_t n = std::min(a.size(), n1 + b2.size());
+-  size_t i = 0;
+-  for (; i < n; ++i) {
+-    const int32_t t = a[i];
+-    if (t >= vocab || t != (i < n1 ? b1[i] : b2[i - n1])) break;
+-  }
+-  return static_cast<int64_t>(i);
++// the length of the common prefix of a and the concatenation b1 ++ b2 (matching past content-hashed media spans)
++int64_t lcp2(const std::vector<int32_t> &a, const std::vector<MediaSpan> &a_spans,
++             const int32_t *b1, size_t n1, const std::vector<int32_t> &b2,
++             const std::vector<MediaSpan> &b_spans, int64_t vocab) {
++  return media_lcp2(a, a_spans, b1, n1, b2, b_spans, vocab);
+ }
+ }  // namespace
+ 
+@@ -2010,10 +2006,13 @@ int64_t BatchEngine::pc_cut(const Req &r) const {
+   if (!pc_on_ || r.params.prefix_mark < 0 || r.params.prefix_mark < cfg_.prefix_mark_min) return -1;
+   const int64_t al = std::max(1, m_.snap_align()), TN = static_cast<int64_t>(r.prompt.size());
+   const int64_t mk = std::min<int64_t>(r.params.prefix_mark, TN - 1);
+-  const int64_t a = std::min<int64_t>(r.params.prefix_mark / al * al, (TN - al) / al * al);
++  int64_t a = std::min<int64_t>(r.params.prefix_mark / al * al, (TN - al) / al * al);
++  if (pos_inside_media_span(r.params.media_spans, a)) a = clamp_before_media_span(r.params.media_spans, a) / al * al;
+   // prefix_mark_last: the mark's aligned position when it is the cold run's last call start (a call ends there anyway)
+   if (cfg_.prefix_mark_last) {
+-    const int64_t ch = std::max(1, m_.prefill_chunk()), a2 = mk / al * al;
++    const int64_t ch = std::max(1, m_.prefill_chunk());
++    int64_t a2 = mk / al * al;
++    if (pos_inside_media_span(r.params.media_spans, a2)) a2 = clamp_before_media_span(r.params.media_spans, a2) / al * al;
+     if (a2 > a && a2 > 0 && a2 == (TN - 1) / ch * ch) return a2;
+   }
+   return a > 0 && TN - al >= 0 ? a : -1;
+@@ -2070,11 +2069,13 @@ void BatchEngine::pc_drop(int slot, int64_t above) {
+ }
+ 
+ void BatchEngine::pc_evict(int slot) {
+-  pc_tier2_write(slot, pc_[static_cast<size_t>(slot)].hist);  // what the RAM tier gives up goes to NVMe first
+-  pc_free_snaps(slot);
+   SlotCache &c = pc_[static_cast<size_t>(slot)];
++  pc_tier2_write(slot, c.hist, c.media_spans);  // what the RAM tier gives up goes to NVMe first
++  pc_free_snaps(slot);
+   c.hist.clear();
+   c.hist.shrink_to_fit();
++  c.media_spans.clear();
++  c.media_spans.shrink_to_fit();
+   c.live = -1;
+   c.pend = -1;
+   if (kv_shared_) m_.kv_release(slot);
+@@ -2095,25 +2096,22 @@ void BatchEngine::pc_evict(int slot) {
+ //
+ // Nothing here runs unless spill_on_: a directory in the config and the model's store open.
+ 
+-void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, bool save_idx) {
++void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, const std::vector<MediaSpan> &media_spans,
++                                 bool save_idx) {
+   if (!spill_on_ || hist.empty()) return;
+   SlotCache &c = pc_[static_cast<size_t>(slot)];
+   if (c.snaps.empty()) return;  // the newest snapshot is the resume point; without one there is nothing to write
+-  // An image's ids name rows of the vision store, not its content, and start again at the next request (and server): a state behind
+-  // an image would be taken for any other image of that size. So the newest state in front of the first image goes out.
+-  const int64_t V = m_.vocab(), img = std::find_if(hist.begin(), hist.end(), [V](int32_t t) { return t >= V; }) - hist.begin();
+-  size_t k = c.snaps.size();
+-  while (k > 0 && img < static_cast<int64_t>(hist.size()) && c.snaps[k - 1].pos > img) --k;
+-  if (k == 0) return;
+-  const auto &snap = c.snaps[k - 1];
+-  const int64_t pos = snap.pos;
++  const int64_t pos = c.snaps.back().pos;
+   if (pos < std::max<int64_t>(cfg_.kv_spill_min_tokens, cfg_.prefix_min_tokens)) return;
+   if (pos >= static_cast<int64_t>(hist.size())) return;  // the tokens behind it are not the whole state's history
+-  if (spill_idx_.holds(hist, pos)) return;  // the same state is already on disk
++  if (pos_inside_media_span(media_spans, pos)) return;  // never spill a state positioned mid-image
++  const std::vector<MediaSpan> spans = clip_media_spans(media_spans, pos);
++  if (!media_spans_cover_virtual(hist, pos, spans, m_.vocab())) return;  // never spill un-hashed virtual tokens
++  if (spill_idx_.holds(hist, pos, spans, m_.vocab())) return;  // the same state is already on disk
+   // what this costs the scheduler (every running request waits for it: a soak test's 30-35 s pauses were
+   // three of these, 258K tokens each). One stderr line when it held the loop over 1 s, every save with XEN_SPILL_LOG.
+   const auto t_spill = clock::now();
+-  const uint64_t snap_key = m_.snap_spill(slot, snap.id);
++  const uint64_t snap_key = m_.snap_spill(slot, c.snaps.back().id);
+   if (snap_key == 0) return;  // nothing written (the store is closed): the cold path, as without the tier
+   const uint64_t kv_key = kv_shared_ ? m_.kv_spill_for(slot, pos, snap_key) : 0;  // paired with its snapshot record
+   if (kv_shared_ && kv_key == 0) {  // the page image did not commit: the pages are about to be released, so an entry would resume nothing
+@@ -2122,6 +2120,7 @@ void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, boo
+   }
+   model::KvSpillIndex::Entry e;
+   e.hist = hist;
++  e.media_spans = spans;
+   e.pos = pos;
+   e.tier = c.tier;
+   e.snap_key = snap_key;
+@@ -2143,7 +2142,8 @@ void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, boo
+   stats_.spill_evictions = m_.spill_evictions();  // what the store's cap removed (engine.hpp: Stats)
+ }
+ 
+-bool BatchEngine::pc_tier2_in(const PcCand &c, int dst, const std::vector<int32_t> &T, int tier, int64_t &start) {
++bool BatchEngine::pc_tier2_in(const PcCand &c, int dst, const std::vector<int32_t> &T,
++                              const std::vector<MediaSpan> &T_spans, int tier, int64_t &start) {
+   start = 0;
+   // The record by its id, not by the place pc_find saw it at: place() evicted parked sequences for this request since then
+   // (pc_evict -> pc_tier2_write), and once the index holds kv_spill_records records every write drops the least recently
+@@ -2154,20 +2154,20 @@ bool BatchEngine::pc_tier2_in(const PcCand &c, int dst, const std::vector<int32_
+   if (entry != c.snap) {
+     const model::KvSpillIndex::Entry *o = spill_idx_.get(c.snap);  // what the place alone names now
+     const char *was = !o ? "no record"
+-                      : model::KvSpillIndex::continues(*o, T, tier, cfg_.prefix_min_tokens) ? "a record that also continues this prompt"
+-                      : o->pos >= static_cast<int64_t>(T.size())                              ? "another sequence's record that ends past this prompt"
+-                                                                                               : "another sequence's record";
++                      : model::KvSpillIndex::continues(*o, T, tier, cfg_.prefix_min_tokens, m_.vocab(), T_spans) ? "a record that also continues this prompt"
++                      : o->pos >= static_cast<int64_t>(T.size())                                                  ? "another sequence's record that ends past this prompt"
++                                                                                                                  : "another sequence's record";
+     std::fprintf(stderr, "engine: Tier-2 record %llu (%lld tokens) for a %zu-token prompt moved in the index from place %d to %d before its reload "
+                          "(the place alone now names %s)\n",
+                  static_cast<unsigned long long>(c.rec), static_cast<long long>(c.R), T.size(), c.snap, entry, was);
+     std::lock_guard<std::mutex> lk(stats_mu_);
+     stats_.spill_index_moved++;
+   }
+-  if (entry < 0) entry = spill_idx_.match(T, tier, cfg_.prefix_min_tokens);  // it left the index: another record may still continue T
++  if (entry < 0) entry = spill_idx_.match(T, tier, cfg_.prefix_min_tokens, m_.vocab(), T_spans);  // it left the index: another record may still continue T
+   model::KvSpillIndex::Entry *e = spill_idx_.get(entry);
+   if (!e) return false;
+   // what the request relies on from here: a state at a position inside T (one token left) over T's own first tokens
+-  if (!model::KvSpillIndex::continues(*e, T, tier, cfg_.prefix_min_tokens)) {
++  if (!model::KvSpillIndex::continues(*e, T, tier, cfg_.prefix_min_tokens, m_.vocab(), T_spans)) {
+     std::fprintf(stderr, "engine: Tier-2 record %llu at position %lld does not continue a %zu-token prompt: not reloaded (a cold prefill)\n",
+                  static_cast<unsigned long long>(e->id), static_cast<long long>(e->pos), T.size());
+     return false;
+@@ -2241,6 +2241,7 @@ void BatchEngine::pc_park(Req &r, Finish f) {
+   } else {  // inside its prompt: the tokens fed and the next one
+     c.hist.assign(r.prompt.begin(), r.prompt.begin() + static_cast<std::ptrdiff_t>(std::min(r.prompt.size(), r.prefilled + 1)));
+   }
++  c.media_spans = clip_media_spans(r.params.media_spans, static_cast<int64_t>(c.hist.size()));
+   // a live state whose rows past the prompt came from decode steps continues only with prefix_live: the cold run would
+   // prefill those tokens (other numerics); one made of prefill rows only, at the alignment, always
+   const bool exact = r.pos <= static_cast<int64_t>(r.prompt.size()) && r.pos % std::max(1, m_.snap_align()) == 0;
+@@ -2303,7 +2304,7 @@ bool BatchEngine::pc_free_one(int current, bool mark) {
+     if (vs >= 0) {
+       SlotCache &c = pc_[static_cast<size_t>(vs)];
+       // the slot's last snapshot is its resume point; written to NVMe before it goes (pc_evict below finds none left)
+-      if (vk + 1 == c.snaps.size() && c.live < 0 && !busy(vs)) pc_tier2_write(vs, c.hist);
++      if (vk + 1 == c.snaps.size() && c.live < 0 && !busy(vs)) pc_tier2_write(vs, c.hist, c.media_spans);
+       m_.snap_free(c.snaps[vk].id);
+       c.snaps.erase(c.snaps.begin() + static_cast<std::ptrdiff_t>(vk));
+       --pc_count_;
+@@ -2333,7 +2334,7 @@ bool BatchEngine::pc_free_one(int current, bool mark) {
+   if (victim < 0) return false;
+   SlotCache &c = pc_[static_cast<size_t>(victim)];
+   const size_t k = pick(victim);
+-  if (k + 1 == c.snaps.size() && c.live < 0 && !busy(victim)) pc_tier2_write(victim, c.hist);  // as above
++  if (k + 1 == c.snaps.size() && c.live < 0 && !busy(victim)) pc_tier2_write(victim, c.hist, c.media_spans);  // as above
+   m_.snap_free(c.snaps[k].id);
+   c.snaps.erase(c.snaps.begin() + static_cast<std::ptrdiff_t>(k));
+   --pc_count_;
+@@ -2432,7 +2433,7 @@ int BatchEngine::tier_for(int64_t n, int64_t rem) const {
+ }
+ 
+ // The longest usable cached prefix of T: a parked slot's live state or any slot's snapshot (src -1: none).
+-BatchEngine::PcCand BatchEngine::pc_find(const std::vector<int32_t> &T, int tier) const {
++BatchEngine::PcCand BatchEngine::pc_find(const std::vector<int32_t> &T, const std::vector<MediaSpan> &T_spans, int tier) const {
+   PcCand best;
+   const bool strict = m_.prefix_strict();
+   const int64_t TN = static_cast<int64_t>(T.size());
+@@ -2442,10 +2443,15 @@ BatchEngine::PcCand BatchEngine::pc_find(const std::vector<int32_t> &T, int tier
+     const Req *b = busy(s);
+     if (tiers_ > 1 && c.tier != tier) continue;  // another YaRN tier's rows
+     if (b ? c.snaps.empty() : (c.hist.empty() || (c.live < 0 && c.snaps.empty()))) continue;
+-    const int64_t L = b ? lcp2(T, b->prompt.data(), b->prompt_len, b->out, m_.vocab()) : lcp2(T, c.hist.data(), c.hist.size(), {}, m_.vocab());
++    const std::vector<MediaSpan> &b_spans = b ? b->params.media_spans : c.media_spans;
++    const int64_t L = b ? lcp2(T, T_spans, b->prompt.data(), b->prompt_len, b->out, b_spans, m_.vocab())
++                        : lcp2(T, T_spans, c.hist.data(), c.hist.size(), {}, b_spans, m_.vocab());
+     // the calls from R keep a cold prefill's numerics (pf_call_rows) unless fewer than snap_align rows are left and
+-    // the cold run's last call does not start at R
+-    auto continues = [&](int64_t R) { return R >= cfg_.prefix_min_tokens && R < TN && (strict ? R < L : R <= L); };
++    // the cold run's last call does not start at R; never resume strictly inside a media span
++    auto continues = [&](int64_t R) {
++      return R >= cfg_.prefix_min_tokens && R < TN && (strict ? R < L : R <= L) &&
++             !pos_inside_media_span(T_spans, R) && !pos_inside_media_span(b_spans, R);
++    };
+     auto usable = [&](int64_t R) { return continues(R) && (TN - R >= al || R == (TN - 1) / chunk * chunk); };
+     // prefix_live gives up a cold prefill's numerics for the live state already (its rows past the prompt came from
+     // decode steps), so it continues a prompt however few rows follow it; refusing a short follow-up turn re-reads
+@@ -2464,7 +2470,7 @@ BatchEngine::PcCand BatchEngine::pc_find(const std::vector<int32_t> &T, int tier
+   // Tier-2: a sequence the RAM tier gave up but NVMe still holds. It loses a tie with anything in RAM (rank -1): the
+   // copy back costs a read of the record, so a state already in memory or on a slot is taken first.
+   if (spill_on_) {
+-    const int i = spill_idx_.match(T, tier, cfg_.prefix_min_tokens);
++    const int i = spill_idx_.match(T, tier, cfg_.prefix_min_tokens, m_.vocab(), T_spans);
+     if (i >= 0) {
+       const model::KvSpillIndex::Entry *e = spill_idx_.get(i);
+       if (e && (best.src < 0 || e->pos > best.R)) best = {-2, e->pos, i, -1, e->id};
+@@ -2484,7 +2490,8 @@ BatchEngine::PcCand BatchEngine::pc_find(const std::vector<int32_t> &T, int tier
+ // saves it at least prefix_min_tokens the leader has not prefilled yet, and only when no cached state would take it
+ // further than the leader is now (prefill calls run one at a time, so the wait is the time of rows it would have
+ // prefilled itself). Null: place it now.
+-BatchEngine::Req *BatchEngine::pc_leader(const std::vector<int32_t> &T, int tier, int64_t &cut) const {
++BatchEngine::Req *BatchEngine::pc_leader(const std::vector<int32_t> &T, const std::vector<MediaSpan> &T_spans,
++                                         int tier, int64_t &cut) const {
+   cut = -1;
+   if (!pc_on_ || !cfg_.prefix_share) return nullptr;
+   const int64_t TN = static_cast<int64_t>(T.size()), al = std::max(1, m_.snap_align());
+@@ -2496,17 +2503,19 @@ BatchEngine::Req *BatchEngine::pc_leader(const std::vector<int32_t> &T, int tier
+     if (pb >= TB || b.aborted || (tiers_ > 1 && b.tier != tier)) continue;
+     if (m_.snap_min_len() && TN < TB) continue;  // c829: the leader's snapshot of cut only continues a prompt at least as long as the leader's
+     if (std::min(TN, TB) - al - pb < gain) continue;  // nothing to gain whatever they share
+-    const int64_t L = lcp2(T, b.prompt.data(), b.prompt_len, b.out, m_.vocab());
+-    const int64_t c = std::min({L - strict, TN - al, TB - al}) / al * al;
++    const int64_t L = lcp2(T, T_spans, b.prompt.data(), b.prompt_len, b.out, b.params.media_spans, m_.vocab());
++    int64_t c = std::min({L - strict, TN - al, TB - al}) / al * al;
++    if (pos_inside_media_span(T_spans, c)) c = clamp_before_media_span(T_spans, c) / al * al;
+     if (c < cfg_.prefix_min_tokens || c - pb < gain) continue;
+     if (c > cut) lead = &b, cut = c;
+   }
+-  if (lead && pc_find(T, tier).R > static_cast<int64_t>(lead->prefilled)) lead = nullptr;
++  if (lead && pc_find(T, T_spans, tier).R > static_cast<int64_t>(lead->prefilled)) lead = nullptr;
+   if (!lead) cut = -1;
+   return lead;
+ }
+ 
+-int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cache, int64_t &start, int tier) {
++int BatchEngine::place(const std::vector<int32_t> &T, const std::vector<MediaSpan> &T_spans,
++                       int64_t need, bool use_cache, int64_t &start, int tier) {
+   start = 0;
+   if (free_slots_.empty()) return -1;
+   if (!pc_on_) {  // the last free slot, a fresh sequence
+@@ -2520,7 +2529,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
+     return slot;
+   }
+   // 1. the longest usable cached prefix: a parked slot's live state or any slot's snapshot
+-  PcCand best = use_cache ? pc_find(T, tier) : PcCand{};
++  PcCand best = use_cache ? pc_find(T, T_spans, tier) : PcCand{};
+   const int64_t TN = static_cast<int64_t>(T.size());
+   // XEN_PC_LCP_LOG=1 (diagnostic): per placement, every slot's common prefix with the prompt and its snapshots
+   // (position, m = a mark), so a re-prefill can be told apart: the snapshot gone (evicted) or the prompt differing earlier
+@@ -2531,7 +2540,8 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
+       const SlotCache &c = pc_[static_cast<size_t>(s)];
+       const Req *b = busy(s);
+       if (b ? c.snaps.empty() : c.hist.empty()) continue;
+-      const int64_t L = b ? lcp2(T, b->prompt.data(), b->prompt_len, b->out, m_.vocab()) : lcp2(T, c.hist.data(), c.hist.size(), {}, m_.vocab());
++      const int64_t L = b ? lcp2(T, T_spans, b->prompt.data(), b->prompt_len, b->out, b->params.media_spans, m_.vocab())
++                          : lcp2(T, T_spans, c.hist.data(), c.hist.size(), {}, c.media_spans, m_.vocab());
+       line += " | slot " + std::to_string(s) + (b ? " running" : " parked") + " lcp=" + std::to_string(L) + " hist=" +
+               std::to_string(b ? static_cast<int64_t>(b->prompt_len) : static_cast<int64_t>(c.hist.size())) + " live=" + std::to_string(c.live) + " snaps=";
+       for (const Snap &sn : c.snaps) line += std::to_string(sn.pos) + (sn.mark ? "m" : "") + (m_.prefix_tracked(s, sn.id) ? "" : "u") + ",";
+@@ -2620,7 +2630,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
+     // Non-pooled models overwrite dst's global pages from best.R onward: spill its deeper prefix first if worth saving.
+     if (spill_on_ && !kv_shared_ && !dc.snaps.empty() &&
+         dc.snaps.back().pos - best.R >= std::max<int64_t>(1, cfg_.kv_spill_min_tokens))
+-      pc_tier2_write(dst, dc.hist);
++      pc_tier2_write(dst, dc.hist, dc.media_spans);
+     if (kv_shared_) m_.kv_trim(dst, best.R);
+     pc_drop(dst, best.R);  // it writes from R on: later snapshots are over pages it overwrites
+   } else {
+@@ -2631,6 +2641,8 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
+   dc.tier = tier;
+   dc.hist.clear();
+   dc.hist.shrink_to_fit();
++  dc.media_spans.clear();
++  dc.media_spans.shrink_to_fit();
+   dc.live = -1;
+   dc.pend = -1;
+   dc.tick = ++pc_tick_;
+@@ -2651,7 +2663,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
+     else if (!late) m_.snap_fork(dst, best.src, pc_[static_cast<size_t>(best.src)].snaps[static_cast<size_t>(best.snap)].id);
+     pc_[static_cast<size_t>(best.src)].tick = pc_tick_;
+     start = best.R;
+-  } else if (best.src == -2 && !pc_tier2_in(best, dst, T, tier, start)) {
++  } else if (best.src == -2 && !pc_tier2_in(best, dst, T, T_spans, tier, start)) {
+     best = PcCand{};  // the record's bytes are gone (the cap took them, or a file read failed): the cold prefill runs
+   }
+   {
+@@ -2802,7 +2814,7 @@ void BatchEngine::loop() {
+       int64_t start = 0;
+       const bool lps = !r.resumed && r.params.prompt_logprobs >= 0;  // preempted inside its prompt: every row's logprobs again
+       const int tier = tier_for(static_cast<int64_t>(r.prompt.size()), r.params.max_tokens - r.generated);
+-      const int slot = place(r.prompt, pf_need(r.prompt.size()), !lps && !r.no_cache, start, tier);
++      const int slot = place(r.prompt, r.params.media_spans, pf_need(r.prompt.size()), !lps && !r.no_cache, start, tier);
+       if (slot < 0) {
+         kv_blocked = true;
+         break;
+@@ -2859,7 +2871,7 @@ void BatchEngine::loop() {
+           // prompt logprobs need every prompt row's logits: no cached prefix
+           tier = tier_for(static_cast<int64_t>(w.prompt.size()), w.params.max_tokens);
+           int64_t cut = -1;
+-          if (Req *b = w.params.prompt_logprobs < 0 ? pc_leader(w.prompt, tier, cut) : nullptr) {
++          if (Req *b = w.params.prompt_logprobs < 0 ? pc_leader(w.prompt, w.params.media_spans, tier, cut) : nullptr) {
+             w.held = true;  // it waits for b's prefill to pass `cut`; the requests behind it go on
+             w.hold_id = b->id;
+             w.hold_len = cut;
+@@ -2874,7 +2886,7 @@ void BatchEngine::loop() {
+             stats_.prefix_holds++;
+             continue;
+           }
+-          slot = place(w.prompt, pf_need(w.prompt.size()), w.params.prompt_logprobs < 0, start, tier);
++          slot = place(w.prompt, w.params.media_spans, pf_need(w.prompt.size()), w.params.prompt_logprobs < 0, start, tier);
+           if (slot < 0) break;  // waits for pages (the pick stays first)
+         }
+       }
+@@ -3030,7 +3042,7 @@ void BatchEngine::loop() {
+         // (the prefix cache keeps the useful ones); a mark when the call ends at the request's cut (pc_cut) or ends its
+         // prompt
+         if (const int64_t e = static_cast<int64_t>(r.prefilled), al = std::max(1, m_.snap_align());
+-            pc_on_ && e >= cfg_.prefix_min_tokens && e % al == 0)
++            pc_on_ && e >= cfg_.prefix_min_tokens && e % al == 0 && !pos_inside_media_span(r.params.media_spans, e))
+           pc_snapshot(r.slot, e, r.prefilled == r.prompt.size() || e == pc_cut(r) ||
+                                      (cfg_.prefix_mark_last && e == (static_cast<int64_t>(r.prompt.size()) - 1) / al * al));
+         // prompt tokens counted once (a recompute after a preemption is not new prompt input)
+diff --git a/src/serve/backend.cpp b/src/serve/backend.cpp
+index 5bdc830..b9aa2ee 100644
+--- a/src/serve/backend.cpp
++++ b/src/serve/backend.cpp
+@@ -307,6 +307,7 @@ class VisionHook final : public server::MediaHook {
+   int32_t vision_start() const override { return st_.config().vision_start; }
+   int32_t vision_end() const override { return st_.config().vision_end; }
+   int32_t pad_token(int64_t id) const override { return st_.pad_token(id); }
++  std::string media_tag() const override { return "qwen-vit"; }
+   bool add_image(const util::Image &img, Tokens &out, int &status, std::string &err, uint64_t owner) override {
+     model::VisionInput in;
+     status = 400;
+diff --git a/src/server/server.cpp b/src/server/server.cpp
+index f4931b0..b2d98cc 100644
+--- a/src/server/server.cpp
++++ b/src/server/server.cpp
+@@ -1716,6 +1716,7 @@ struct Server::Impl final : core::EventSink {
+     if (!parse_response_format(r, constraint_schema, constrained, raw_choice, err)) return send_error(err);
+ 
+     auto& prompt = p.prompt;
++    std::vector<core::MediaSpan> media_spans;
+     auto& prompt_text = p.prompt_text;
+     bool& thinking = p.thinking;
+     bool& tools_on = p.tools_on;
+@@ -1823,7 +1824,13 @@ struct Server::Impl final : core::EventSink {
+         // whole request, images and videos alike; the store waits only when another request holds a row.
+         static std::atomic<uint64_t> media_owner_seq{0};
+         const uint64_t media_owner = ++media_owner_seq;
++        const std::string media_tag =
++            model.name + "|" + cfg.media->media_tag() + "|" + std::to_string(cfg.media->image_token()) + "|" +
++            std::to_string(cfg.media->image_start()) + "|" + std::to_string(cfg.media->image_end());
+         std::vector<server::MediaHook::Tokens> imgs;
++        std::vector<core::MediaHash128> img_hashes;
++        imgs.reserve(image_urls.size());
++        img_hashes.reserve(image_urls.size());
+         for (size_t k = 0; k < image_urls.size(); ++k) {
+           std::string bytes, ierr;
+           if (!util::load_media_url(*image_urls[k], cfg.fetch, bytes, ierr)) return send_error({400, "image " + std::to_string(k + 1) + ": " + ierr, "BadRequestError", "messages"});
+@@ -1841,14 +1848,18 @@ struct Server::Impl final : core::EventSink {
+               return send_error({400, "image " + std::to_string(k + 1) + ": " + opening + (aerr.empty() ? std::string() : " (" + aerr + ")"), "BadRequestError", "messages"});
+             }
+           }
++          const core::MediaHash128 h = core::media_image_hash_128(
++              im.rgb.data(), im.rgb.size(), im.w, im.h, media_tag, cfg.media->max_pixels());
+           server::MediaHook::Tokens t;
+           int status = 400;
+           if (!cfg.media->add_image(im, t, status, ierr, media_owner))
+             return send_error({status, "image " + std::to_string(k + 1) + ": " + ierr, status == 503 ? "ServiceUnavailableError" : "BadRequestError", "messages"});
+           imgs.push_back(std::move(t));
++          img_hashes.push_back(h);
+         }
+         // a video's expansion = per frame: its timestamp's tokens, <|vision_start|>, its ids, <|vision_end|>
+         std::vector<std::vector<int32_t>> vids;
++        std::vector<std::vector<core::MediaSpan>> vid_spans;
+         for (size_t k = 0; k < video_urls.size(); ++k) {
+           std::string bytes, verr;
+           if (!util::load_media_url(*video_urls[k], cfg.fetch, bytes, verr)) return send_error({400, "video " + std::to_string(k + 1) + ": " + verr, "BadRequestError", "messages"});
+@@ -1858,15 +1869,25 @@ struct Server::Impl final : core::EventSink {
+           if (!cfg.media->add_video(bytes, frames, stamps, status, verr, media_owner))
+             return send_error({status, "video " + std::to_string(k + 1) + ": " + verr, status == 503 ? "ServiceUnavailableError" : "BadRequestError", "messages"});
+           std::vector<int32_t> ids;
++          std::vector<core::MediaSpan> fspans;
+           for (size_t f = 0; f < frames.size(); ++f) {
++            const std::string_view stamp = f < stamps.size() ? std::string_view(stamps[f]) : std::string_view{};
+             if (f < stamps.size())
+               for (int32_t t : tok.encode(stamps[f])) ids.push_back(t);
+             ids.push_back(cfg.media->vision_start());
++            const int64_t rel_pos = static_cast<int64_t>(ids.size());
+             for (int i = 0; i < frames[f].count; ++i) ids.push_back(static_cast<int32_t>(frames[f].base + i));
++            if (frames[f].count > 0) {
++              const core::MediaHash128 fh = core::media_video_frame_hash_128(
++                  reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), f, stamp, media_tag,
++                  cfg.media->max_pixels());
++              fspans.push_back(core::MediaSpan{rel_pos, frames[f].count, fh.lo, fh.hi});
++            }
+             ids.push_back(cfg.media->vision_end());
+             p.media.push_back(std::move(frames[f].lease));
+           }
+           vids.push_back(std::move(ids));
++          vid_spans.push_back(std::move(fspans));
+         }
+         const int32_t pad = cfg.media->image_token(), vpad = cfg.media->video_token();
+         auto count_placeholders = [&] {
+@@ -1896,16 +1917,25 @@ struct Server::Impl final : core::EventSink {
+         for (int32_t t : prompt) {
+           if (t == pad) {
+             if (!imgs[k].explicit_ids.empty()) {
++              const int64_t span_pos = static_cast<int64_t>(expanded.size());
++              const int32_t span_cnt = static_cast<int32_t>(imgs[k].explicit_ids.size());
+               expanded.insert(expanded.end(), imgs[k].explicit_ids.begin(), imgs[k].explicit_ids.end());
++              media_spans.push_back(core::MediaSpan{span_pos, span_cnt, img_hashes[k].lo, img_hashes[k].hi});
+             } else {
+               if (istart >= 0) expanded.push_back(istart);
++              const int64_t span_pos = static_cast<int64_t>(expanded.size());
+               for (int i = 0; i < imgs[k].count; ++i) expanded.push_back(static_cast<int32_t>(imgs[k].base + i));
++              if (imgs[k].count > 0)
++                media_spans.push_back(core::MediaSpan{span_pos, imgs[k].count, img_hashes[k].lo, img_hashes[k].hi});
+               if (iend >= 0) expanded.push_back(iend);
+             }
+             p.media.push_back(std::move(imgs[k].lease));
+             ++k;
+           } else if (vpad >= 0 && t == vpad) {
++            const int64_t vbase = static_cast<int64_t>(expanded.size());
+             expanded.insert(expanded.end(), vids[j].begin(), vids[j].end());
++            for (const core::MediaSpan& fs : vid_spans[j])
++              media_spans.push_back(core::MediaSpan{vbase + fs.pos, fs.count, fs.hash_lo, fs.hash_hi});
+             ++j;
+           } else {
+             expanded.push_back(t);
+@@ -2053,6 +2083,7 @@ struct Server::Impl final : core::EventSink {
+           sp.prefix_mark = static_cast<int32_t>(i);
+           break;
+         }
++    sp.media_spans = std::move(media_spans);
+     if (constrained) {  // a thinking chat is constrained after its reasoning ends (</think>)
+       std::string cerr;
+       const Value& s = raw_choice ? *constraint_schema.get("enum") : constraint_schema;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 7f0b3d8..8916f57 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -32,7 +32,8 @@ xenithium_test(kv-spill-async-host LIBS xenithium_model Threads::Threads)  # the
+ xenithium_test(thinking-budget-host TIMEOUT 120 LIBS xenithium_serve)  # --thinking-budget: the cutoff closes a runaway reasoning block with the encoded --thinking-end-str, drops its pending drafts, keeps the KV state consistent and leaves a non-empty answer; budget 0 and a self-closed block are untouched; the flag / XEN_THINKING_BUDGET parse and the negative-budget exit 2
+ target_sources(xenithium-test-thinking-budget-host PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/options.cpp)  # the gate drives the server's own command line (server_cli::parse)
+ xenithium_test(kv-outgrew-host TIMEOUT 120 LIBS xenithium_serve)  # a request whose prefill the model refuses (position + rows past its slot's KV: "the prompt outgrew the KV capacity") or whose prompt fills the slot fails alone with a 400 naming the counts; neighbours decode on unchanged, the slots are freed, the engine keeps serving; a full shared pool only waits
+-xenithium_test(spill-reload-host TIMEOUT 180 LIBS xenithium_serve)  # a Tier-2 (NVMe) reload restores the record that was chosen, found by its id after place()'s own evictions wrote and trimmed records (the index's places move): never another sequence's state, never a position past the prompt (the prefill read past its prompt: c558); a soak with preemptions, the RAM prefix cache and 3 records gives every answer the reference answer
++xenithium_test(spill-reload-host TIMEOUT 180 LIBS xenithium_serve)
++xenithium_test(prefix-cache-images TIMEOUT 120 LIBS xenithium_serve)  # v1.5.4: content-hashed post-image KV prefix caching (RAM + Tier-2 spill + mid-image clamp + LRU ViT skip)  # a Tier-2 (NVMe) reload restores the record that was chosen, found by its id after place()'s own evictions wrote and trimmed records (the index's places move): never another sequence's state, never a position past the prompt (the prefill read past its prompt: c558); a soak with preemptions, the RAM prefix cache and 3 records gives every answer the reference answer
+ xenithium_test(thinking-effort-host TIMEOUT 120 LIBS xenithium_serve)  # the per-effort thinking budget table, reasoning.effort alias, own thinking_token_budget, --thinking-budget-table
+ target_sources(xenithium-test-thinking-effort-host PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/options.cpp)
+ xenithium_test(fast-preset-host TIMEOUT 120 LIBS xenithium_serve)  # the opt-in "fast" preset: request field + XEN_PRESET_DEFAULT, never on tool turns / own system prompts, the voice prefix (byte-equal to tests/data/fast_preset_voice.txt, credit in NOTICE), the halved thinking budget
+diff --git a/tests/test_prefix_cache_images.cpp b/tests/test_prefix_cache_images.cpp
+new file mode 100644
+index 0000000..71f88f6
+--- /dev/null
++++ b/tests/test_prefix_cache_images.cpp
+@@ -0,0 +1,837 @@
++// Host-only gate for B-Line v1.5.4 Content-Hashed Post-Image KV Prefix Caching:
++//   1. FIPS 180-4 SHA-256 vectors + 128-bit media digest sensitivity (1 pixel, dims, tag, max_pixels).
++//   2. media_lcp2() & clamp invariants (identical image w/ new virtual ids, 1-px modified image w/ reused
++//      virtual ids, 2-image partial hit, Pixtral explicit_ids structural tokens, mid-image truncation,
++//      malformed spans, un-hashed virtual tokens, text-only parity).
++//   3. BatchEngine RAM prefix cache:
++//      - Identical image multi-turn cache HIT past image (different ephemeral virtual ids).
++//      - 1-pixel modified image cache MISS cleanly before image (even with identical virtual ids).
++//      - 2-image chat: HIT past image 1 + middle text, MISS cleanly at modified image 2 start.
++//      - Mid-image alignment / prefix_mark clamp: never snapshots or resumes strictly inside an image span.
++//      - Text-only prefix caching unchanged.
++//   4. Tier-2 KvSpillIndex ver=1 (text-only backward compat) and ver=2 (media_spans persistence + anti-collision)
++//      + full BatchEngine Tier-2 eviction & reload over an image-bearing prefix.
++//   5. MediaEmbLruCache bounded LRU behavior (ViT skip on cache hit, 1-px miss, LRU eviction, cap=0 disable).
++//
++// No GPU, no checkpoint, no network.
++// Copyright 2026 nxtlvltech. Apache-2.0 (see LICENSE, NOTICE).
++#include <unistd.h>
++
++#include <algorithm>
++#include <chrono>
++#include <condition_variable>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#include "xenithium/core/batch_engine.hpp"
++#include "xenithium/core/media_span.hpp"
++#include "xenithium/model/kv_spill.hpp"
++
++namespace core = xenithium::core;
++namespace model = xenithium::model;
++
++namespace {
++
++int g_failures = 0;
++
++void expect(bool ok, const std::string &what) {
++  std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", what.c_str());
++  std::fflush(stdout);
++  if (!ok) ++g_failures;
++}
++
++std::string sha256_hex_of(const std::string &s) {
++  core::MediaSha256 h;
++  h.update(s.data(), s.size());
++  uint8_t d[32];
++  h.finish(d);
++  static constexpr char kHex[] = "0123456789abcdef";
++  std::string out(64, '0');
++  for (int i = 0; i < 32; ++i) {
++    out[static_cast<size_t>(i * 2 + 0)] = kHex[(d[i] >> 4) & 0xf];
++    out[static_cast<size_t>(i * 2 + 1)] = kHex[d[i] & 0xf];
++  }
++  return out;
++}
++
++constexpr int32_t kEos = 0;
++constexpr int64_t kVocab = 512;
++
++// Scripted StepModel that records every token fed to prefill, every snapshot position taken,
++// and computes deterministic outputs from canonical token history (mapping each virtual token id
++// through a canonical content table so identical images produce identical model states regardless
++// of ephemeral virtual token ids, while modified images produce distinct states).
++class ScriptedVisionModel final : public core::StepModel {
++ public:
++  ScriptedVisionModel(int slots, int snap_cap, int align, int chunk, bool enable_spill = false)
++      : slots_(slots),
++        snap_cap_(snap_cap),
++        align_(align),
++        chunk_(chunk),
++        spill_(enable_spill),
++        slot_hist_(static_cast<size_t>(slots)),
++        slot_live_(static_cast<size_t>(slots), false),
++        snaps_(static_cast<size_t>(snap_cap)) {}
++
++  // Map a virtual token id -> canonical value (simulating content-derived vision embeddings).
++  void bind_virtual_range(int32_t base, int count, uint64_t content_tag) {
++    std::lock_guard<std::mutex> lk(mu_);
++    for (int i = 0; i < count; ++i) {
++      virt_canon_[base + i] = static_cast<uint64_t>(content_tag * 1315423911ull + static_cast<uint64_t>(i) + 1ull);
++    }
++  }
++
++  int64_t vocab() const override { return kVocab; }
++  int64_t capacity() const override { return 4096; }
++  int slots() const override { return slots_; }
++  int max_rows() const override { return slots_; }
++  int prefill_chunk() const override { return chunk_; }
++  int snap_capacity() const override { return snap_cap_; }
++  int snap_align() const override { return align_; }
++  bool snap_live(int slot) const override {
++    std::lock_guard<std::mutex> lk(mu_);
++    return slot >= 0 && slot < slots_ && slot_live_[static_cast<size_t>(slot)] &&
++           !slot_hist_[static_cast<size_t>(slot)].empty();
++  }
++
++  void begin(int slot) override {
++    std::lock_guard<std::mutex> lk(mu_);
++    slot_hist_[static_cast<size_t>(slot)].clear();
++    slot_live_[static_cast<size_t>(slot)] = true;
++  }
++
++  void resume(int slot) override {
++    std::lock_guard<std::mutex> lk(mu_);
++    slot_live_[static_cast<size_t>(slot)] = true;
++  }
++
++  void prefill(int slot, const int32_t *tokens, int m, int32_t next) override {
++    (void)next;
++    std::lock_guard<std::mutex> lk(mu_);
++    auto &h = slot_hist_[static_cast<size_t>(slot)];
++    const int64_t start_pos = static_cast<int64_t>(h.size());
++    prefill_calls_.push_back({slot, start_pos, m});
++    for (int i = 0; i < m; ++i) {
++      const int32_t t = tokens[i];
++      prefilled_tokens_.push_back(t);
++      h.push_back(canon_of_locked(t));
++    }
++    pf_slot_ = slot;
++  }
++
++  int32_t prefill_pick() override {
++    std::lock_guard<std::mutex> lk(mu_);
++    return pick_of(slot_hist_[static_cast<size_t>(pf_slot_)]);
++  }
++
++  void prefill_logits(std::vector<float> &row) override {
++    std::lock_guard<std::mutex> lk(mu_);
++    row.assign(static_cast<size_t>(kVocab), -5.0f);
++    row[static_cast<size_t>(pick_of(slot_hist_[static_cast<size_t>(pf_slot_)]))] = 10.0f;
++  }
++
++  void step(const std::vector<int> &sl, const int32_t *t) override {
++    std::lock_guard<std::mutex> lk(mu_);
++    picks_.clear();
++    for (size_t i = 0; i < sl.size(); ++i) {
++      auto &h = slot_hist_[static_cast<size_t>(sl[i])];
++      h.push_back(canon_of_locked(t[i]));
++      picks_.push_back(pick_of(h));
++    }
++  }
++
++  void picks(int rows, int32_t *out) override {
++    std::lock_guard<std::mutex> lk(mu_);
++    for (int i = 0; i < rows; ++i) out[i] = picks_[static_cast<size_t>(i)];
++  }
++
++  void logits(int rows, std::vector<float> &out) override {
++    std::lock_guard<std::mutex> lk(mu_);
++    out.assign(static_cast<size_t>(rows) * static_cast<size_t>(kVocab), -5.0f);
++    for (int r = 0; r < rows && r < static_cast<int>(picks_.size()); ++r) {
++      out[static_cast<size_t>(r) * static_cast<size_t>(kVocab) + static_cast<size_t>(picks_[static_cast<size_t>(r)])] =
++          10.0f;
++    }
++  }
++
++  int snap_save(int slot) override {
++    std::lock_guard<std::mutex> lk(mu_);
++    for (int id = 0; id < snap_cap_; ++id) {
++      if (!snaps_[static_cast<size_t>(id)].used) {
++        Snap &sn = snaps_[static_cast<size_t>(id)];
++        sn.used = true;
++        sn.hist = slot_hist_[static_cast<size_t>(slot)];
++        snap_positions_taken_.push_back(static_cast<int64_t>(sn.hist.size()));
++        return id;
++      }
++    }
++    return -1;
++  }
++
++  void snap_restore(int slot, int id) override {
++    std::lock_guard<std::mutex> lk(mu_);
++    slot_hist_[static_cast<size_t>(slot)] = snaps_[static_cast<size_t>(id)].hist;
++    slot_live_[static_cast<size_t>(slot)] = true;
++  }
++
++  void snap_fork(int dst, int, int id) override {
++    std::lock_guard<std::mutex> lk(mu_);
++    slot_hist_[static_cast<size_t>(dst)] = snaps_[static_cast<size_t>(id)].hist;
++    slot_live_[static_cast<size_t>(dst)] = true;
++  }
++
++  void snap_free(int id) override {
++    std::lock_guard<std::mutex> lk(mu_);
++    snaps_[static_cast<size_t>(id)].used = false;
++    snaps_[static_cast<size_t>(id)].hist.clear();
++  }
++
++  // Optional Tier-2 spill support for end-to-end spill eviction/reload verification.
++  bool spill_on() const override { return spill_; }
++  uint64_t snap_spill(int, int id) override {
++    std::lock_guard<std::mutex> lk(mu_);
++    if (!spill_ || id < 0 || id >= snap_cap_ || !snaps_[static_cast<size_t>(id)].used) return 0;
++    const uint64_t key = ++next_key_;
++    disk_snap_[key] = snaps_[static_cast<size_t>(id)].hist;
++    ++disk_saves_;
++    return key;
++  }
++  bool snap_restore_disk(int slot, uint64_t key) override {
++    std::lock_guard<std::mutex> lk(mu_);
++    auto it = disk_snap_.find(key);
++    if (it == disk_snap_.end()) return false;
++    slot_hist_[static_cast<size_t>(slot)] = it->second;
++    slot_live_[static_cast<size_t>(slot)] = true;
++    ++disk_reloads_;
++    return true;
++  }
++  void spill_drop(uint64_t, uint64_t snap_key) override {
++    std::lock_guard<std::mutex> lk(mu_);
++    if (snap_key != 0) disk_snap_.erase(snap_key);
++  }
++  bool spill_has(uint64_t key) const override {
++    std::lock_guard<std::mutex> lk(mu_);
++    return disk_snap_.count(key) > 0;
++  }
++
++  std::vector<int32_t> reference_greedy(const std::vector<int32_t> &prompt, int max_tokens) const {
++    std::lock_guard<std::mutex> lk(mu_);
++    std::vector<uint64_t> h;
++    h.reserve(prompt.size() + static_cast<size_t>(max_tokens));
++    for (int32_t t : prompt) h.push_back(canon_of_locked(t));
++    std::vector<int32_t> out;
++    for (int i = 0; i < max_tokens; ++i) {
++      const int32_t t = pick_of(h);
++      out.push_back(t);
++      if (t == kEos) break;
++      h.push_back(canon_of_locked(t));
++    }
++    return out;
++  }
++
++  struct PfCall {
++    int slot = 0;
++    int64_t start_pos = 0;
++    int rows = 0;
++  };
++
++  void clear_trace() {
++    std::lock_guard<std::mutex> lk(mu_);
++    prefill_calls_.clear();
++    prefilled_tokens_.clear();
++    snap_positions_taken_.clear();
++  }
++
++  std::vector<int32_t> prefilled_tokens() const {
++    std::lock_guard<std::mutex> lk(mu_);
++    return prefilled_tokens_;
++  }
++  std::vector<int64_t> snap_positions_taken() const {
++    std::lock_guard<std::mutex> lk(mu_);
++    return snap_positions_taken_;
++  }
++  int disk_saves() const {
++    std::lock_guard<std::mutex> lk(mu_);
++    return disk_saves_;
++  }
++  int disk_reloads() const {
++    std::lock_guard<std::mutex> lk(mu_);
++    return disk_reloads_;
++  }
++
++ private:
++  uint64_t canon_of_locked(int32_t t) const {
++    if (t < kVocab) return static_cast<uint64_t>(static_cast<uint32_t>(t)) + 1ull;
++    auto it = virt_canon_.find(t);
++    if (it != virt_canon_.end()) return it->second;
++    return 0xdeadbeef00000000ull ^ static_cast<uint64_t>(static_cast<uint32_t>(t));
++  }
++
++  static int32_t pick_of(const std::vector<uint64_t> &h) {
++    uint64_t x = 1469598103934665603ull;
++    for (uint64_t v : h) {
++      x ^= v;
++      x *= 1099511628211ull;
++    }
++    x ^= x >> 29;
++    return static_cast<int32_t>(10 + (x % 400));
++  }
++
++  struct Snap {
++    bool used = false;
++    std::vector<uint64_t> hist;
++  };
++  mutable std::mutex mu_;
++  int slots_ = 2, snap_cap_ = 16, align_ = 16, chunk_ = 256;
++  bool spill_ = false;
++  int pf_slot_ = 0;
++  std::vector<std::vector<uint64_t>> slot_hist_;
++  std::vector<bool> slot_live_;
++  std::vector<Snap> snaps_;
++  std::vector<int32_t> picks_;
++  std::unordered_map<int32_t, uint64_t> virt_canon_;
++  std::map<uint64_t, std::vector<uint64_t>> disk_snap_;
++  uint64_t next_key_ = 0;
++  int disk_saves_ = 0, disk_reloads_ = 0;
++  std::vector<PfCall> prefill_calls_;
++  std::vector<int32_t> prefilled_tokens_;
++  std::vector<int64_t> snap_positions_taken_;
++};
++
++struct Collector final : core::EventSink {
++  struct Done {
++    std::vector<int32_t> tokens;
++    int32_t cached = 0;
++    core::Finish finish = core::Finish::none;
++    std::string error;
++  };
++  std::mutex mu;
++  std::condition_variable cv;
++  std::map<uint64_t, Done> res;
++
++  void on_events(const core::Event *evs, size_t n) override {
++    std::lock_guard<std::mutex> lk(mu);
++    for (size_t i = 0; i < n; ++i) {
++      const auto &e = evs[i];
++      auto &d = res[e.id];
++      if (e.cached_tokens >= 0) d.cached = e.cached_tokens;
++      for (int k = 0; k < e.n; ++k) d.tokens.push_back(e.tokens[k]);
++      if (e.finish != core::Finish::none) {
++        d.finish = e.finish;
++        d.error = e.error;
++      }
++    }
++    cv.notify_all();
++  }
++
++  Done wait(uint64_t id) {
++    std::unique_lock<std::mutex> lk(mu);
++    const bool ok = cv.wait_for(lk, std::chrono::seconds(10), [&] {
++      auto it = res.find(id);
++      return it != res.end() && it->second.finish != core::Finish::none;
++    });
++    if (!ok) throw std::runtime_error("timeout waiting for request " + std::to_string(id));
++    return res[id];
++  }
++};
++
++std::vector<int32_t> make_text(int n, int32_t base = 20) {
++  std::vector<int32_t> v(static_cast<size_t>(n));
++  for (int i = 0; i < n; ++i) v[static_cast<size_t>(i)] = static_cast<int32_t>(base + (i % 100));
++  return v;
++}
++
++void test_sha256_and_media_hashes() {
++  expect(sha256_hex_of("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
++         "sha256: empty NIST vector");
++  expect(sha256_hex_of("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
++         "sha256: 'abc' NIST vector");
++
++  std::vector<uint8_t> img_a(16 * 16 * 3, 42);
++  std::vector<uint8_t> img_b = img_a;
++  img_b[77] ^= 1u;  // 1-bit flip in 1 pixel!
++
++  const auto ha1 = core::media_image_hash_128(img_a.data(), img_a.size(), 16, 16, "muse", 1048576);
++  const auto ha2 = core::media_image_hash_128(img_a.data(), img_a.size(), 16, 16, "muse", 1048576);
++  const auto hb = core::media_image_hash_128(img_b.data(), img_b.size(), 16, 16, "muse", 1048576);
++  const auto h_dims = core::media_image_hash_128(img_a.data(), img_a.size(), 32, 8, "muse", 1048576);
++  const auto h_tag = core::media_image_hash_128(img_a.data(), img_a.size(), 16, 16, "pixtral", 1048576);
++  const auto h_mpix = core::media_image_hash_128(img_a.data(), img_a.size(), 16, 16, "muse", 524288);
++
++  expect(ha1 == ha2, "hash: identical RGB + dims + tag + max_pixels matches");
++  expect(ha1 != hb, "hash: 1-bit pixel flip changes 128-bit digest");
++  expect(ha1 != h_dims, "hash: different (w,h) with same pixel buffer changes digest");
++  expect(ha1 != h_tag, "hash: different vision-model tag changes digest");
++  expect(ha1 != h_mpix, "hash: different max_pixels changes digest");
++}
++
++void test_media_lcp2_and_clamps() {
++  const core::MediaHash128 h1{0x1111ull, 0x2222ull};
++  const core::MediaHash128 h2{0x3333ull, 0x4444ull};
++  const core::MediaHash128 h2_mod{0x3333ull, 0x4445ull};
++
++  // 1. Identical image with DIFFERENT virtual IDs -> matches past image + tail text
++  std::vector<int32_t> p1 = make_text(10, 20);
++  for (int i = 0; i < 8; ++i) p1.push_back(static_cast<int32_t>(kVocab + i));
++  auto tail = make_text(12, 150);
++  p1.insert(p1.end(), tail.begin(), tail.end());
++  std::vector<core::MediaSpan> s1 = {{10, 8, h1.lo, h1.hi}};
++
++  std::vector<int32_t> p2 = make_text(10, 20);
++  for (int i = 0; i < 8; ++i) p2.push_back(static_cast<int32_t>(kVocab + 500 + i));
++  p2.insert(p2.end(), tail.begin(), tail.end());
++  p2.push_back(300);
++  std::vector<core::MediaSpan> s2 = {{10, 8, h1.lo, h1.hi}};
++
++  const std::vector<int32_t> empty_b2;
++  expect(core::media_lcp2(p2, s2, p1.data(), p1.size(), empty_b2, s1, kVocab) == 30,
++         "media_lcp2: identical image with different ephemeral virtual IDs matches all 30 tokens");
++
++  // 2. Modified image with IDENTICAL virtual IDs -> stops cleanly at span.pos (10)
++  std::vector<int32_t> p_mod = p1;
++  std::vector<core::MediaSpan> s_mod = {{10, 8, h2.lo, h2.hi}};
++  expect(core::media_lcp2(p_mod, s_mod, p1.data(), p1.size(), empty_b2, s1, kVocab) == 10,
++         "media_lcp2: modified image with SAME virtual IDs stops cleanly at span.pos=10");
++
++  // 3. Un-hashed virtual tokens (empty spans) -> stops at 10 (conservative legacy behavior)
++  expect(core::media_lcp2(p1, {}, p1.data(), p1.size(), empty_b2, {}, kVocab) == 10,
++         "media_lcp2: un-hashed virtual tokens stop at first virtual token (legacy safe)");
++
++  // 4. Mid-image truncation: shorter sequence ends at index 14 (inside [10, 18)) -> must stop at 10!
++  std::vector<int32_t> p_trunc(p2.begin(), p2.begin() + 14);
++  std::vector<core::MediaSpan> s_trunc = {{10, 8, h1.lo, h1.hi}};
++  expect(core::media_lcp2(p_trunc, s_trunc, p1.data(), p1.size(), empty_b2, s1, kVocab) == 10,
++         "media_lcp2: truncated prompt inside image stops at span.pos=10, never mid-image");
++
++  // 5. 2-image chat: Img1 identical, middle text identical, Img2 modified -> stops at Img2.pos
++  std::vector<int32_t> two_a = make_text(8, 20);
++  for (int i = 0; i < 6; ++i) two_a.push_back(static_cast<int32_t>(kVocab + i));         // Img1 [8..14)
++  auto mid = make_text(10, 80);
++  two_a.insert(two_a.end(), mid.begin(), mid.end());                                      // mid [14..24)
++  for (int i = 0; i < 6; ++i) two_a.push_back(static_cast<int32_t>(kVocab + 100 + i));   // Img2 [24..30)
++  two_a.push_back(200);
++  std::vector<core::MediaSpan> two_sa = {{8, 6, h1.lo, h1.hi}, {24, 6, h2.lo, h2.hi}};
++
++  std::vector<int32_t> two_b = make_text(8, 20);
++  for (int i = 0; i < 6; ++i) two_b.push_back(static_cast<int32_t>(kVocab + 700 + i));   // Img1 diff vids
++  two_b.insert(two_b.end(), mid.begin(), mid.end());
++  for (int i = 0; i < 6; ++i) two_b.push_back(static_cast<int32_t>(kVocab + 100 + i));   // Img2 SAME vids, diff hash
++  two_b.push_back(200);
++  std::vector<core::MediaSpan> two_sb = {{8, 6, h1.lo, h1.hi}, {24, 6, h2_mod.lo, h2_mod.hi}};
++  expect(core::media_lcp2(two_b, two_sb, two_a.data(), two_a.size(), empty_b2, two_sa, kVocab) == 24,
++         "media_lcp2: 2-image chat matches past Img1+mid and stops cleanly at modified Img2.pos=24");
++
++  // 6. Pixtral explicit_ids (interleaved virtual tokens and <vocab [IMG_BREAK]/[IMG_END] tokens)
++  std::vector<int32_t> px_a = {5, 6, static_cast<int32_t>(kVocab + 0), static_cast<int32_t>(kVocab + 1), 12,
++                               static_cast<int32_t>(kVocab + 2), static_cast<int32_t>(kVocab + 3), 13, 99};
++  std::vector<int32_t> px_b = {5, 6, static_cast<int32_t>(kVocab + 40), static_cast<int32_t>(kVocab + 41), 12,
++                               static_cast<int32_t>(kVocab + 42), static_cast<int32_t>(kVocab + 43), 13, 99};
++  std::vector<int32_t> px_bad_break = {5, 6, static_cast<int32_t>(kVocab + 40), static_cast<int32_t>(kVocab + 41), 14,
++                                       static_cast<int32_t>(kVocab + 42), static_cast<int32_t>(kVocab + 43), 13, 99};
++  std::vector<core::MediaSpan> px_sp = {{2, 6, h1.lo, h1.hi}};
++  expect(core::media_lcp2(px_b, px_sp, px_a.data(), px_a.size(), empty_b2, px_sp, kVocab) == 9,
++         "media_lcp2: Pixtral explicit_ids with [IMG_BREAK]/[IMG_END] matches past span");
++  expect(core::media_lcp2(px_bad_break, px_sp, px_a.data(), px_a.size(), empty_b2, px_sp, kVocab) == 2,
++         "media_lcp2: Pixtral structural token mismatch inside span rejects entire span at pos=2");
++
++  // 7. Clamp & boundary checks
++  expect(!core::pos_inside_media_span(two_sa, 8), "clamp: pos == span.pos is safe boundary");
++  expect(core::pos_inside_media_span(two_sa, 9), "clamp: pos strictly inside span detected");
++  expect(core::pos_inside_media_span(two_sa, 13), "clamp: pos at span.pos+count-1 detected");
++  expect(!core::pos_inside_media_span(two_sa, 14), "clamp: pos == span.pos+count is safe boundary");
++  expect(core::clamp_before_media_span(two_sa, 11) == 8, "clamp: mid-span clamps to span.pos=8");
++  expect(core::clamp_before_media_span(two_sa, 27) == 24, "clamp: mid-Img2 clamps to span.pos=24");
++  expect(core::clamp_before_media_span(two_sa, 16) == 16, "clamp: text between images unchanged");
++
++  // 8. Text-only parity
++  auto tx_a = make_text(40, 10);
++  auto tx_b = tx_a;
++  tx_b[25] = 444;
++  expect(core::media_lcp2(tx_b, {}, tx_a.data(), tx_a.size(), empty_b2, {}, kVocab) == 25,
++         "media_lcp2: text-only parity unchanged");
++}
++
++void test_batch_engine_post_image_cache() {
++  ScriptedVisionModel m(/*slots=*/2, /*snap_cap=*/16, /*align=*/16, /*chunk=*/256);
++  m.bind_virtual_range(static_cast<int32_t>(kVocab + 0), 32, 101);     // Turn 1 Img1
++  m.bind_virtual_range(static_cast<int32_t>(kVocab + 100), 32, 101);   // Turn 2 Img1 (same content, NEW virtual IDs!)
++
++  std::vector<uint8_t> rgb1(8 * 8 * 3, 10);
++  std::vector<uint8_t> rgb1_mod = rgb1;
++  rgb1_mod[0] ^= 1u;  // 1-pixel change
++  const auto h1 = core::media_image_hash_128(rgb1.data(), rgb1.size(), 8, 8, "muse", 1048576);
++  const auto h1_mod = core::media_image_hash_128(rgb1_mod.data(), rgb1_mod.size(), 8, 8, "muse", 1048576);
++
++  core::BatchConfig cfg;
++  cfg.prefix_cache = true;
++  cfg.prefix_min_tokens = 16;
++  cfg.prefix_mark_min = 16;
++  cfg.prefix_live = true;
++  cfg.prefix_share = false;
++  cfg.eos_ids = {kEos};
++  core::BatchEngine eng(m, cfg);
++  Collector col;
++  eng.start(&col);
++
++  // Turn 1: [sys:16] [Img1:32 @ 16..48] [q1:32 @ 48..80] -> total 80 tokens, prefix_mark=64 (aligned, past Img1!)
++  std::vector<int32_t> p1 = make_text(16, 20);
++  for (int i = 0; i < 32; ++i) p1.push_back(static_cast<int32_t>(kVocab + i));
++  auto q1 = make_text(32, 120);
++  p1.insert(p1.end(), q1.begin(), q1.end());
++
++  core::SamplingParams sp1;
++  sp1.temperature = 0.0f;
++  sp1.max_tokens = 4;
++  sp1.prefix_mark = 64;
++  sp1.media_spans = {{16, 32, h1.lo, h1.hi}};
++
++  eng.submit(1, p1, sp1);
++  auto r1 = col.wait(1);
++  const auto ref1 = m.reference_greedy(p1, 4);
++  expect(r1.finish == core::Finish::length && r1.tokens == ref1 && r1.cached == 0,
++         "engine turn 1: cold prefill matches reference (cached=0)");
++
++  // Turn 2: same sys + SAME Img1 (with DIFFERENT virtual IDs kVocab+100..131!) + q1 + r1.tokens + q2
++  std::vector<int32_t> p2 = make_text(16, 20);
++  for (int i = 0; i < 32; ++i) p2.push_back(static_cast<int32_t>(kVocab + 100 + i));
++  p2.insert(p2.end(), q1.begin(), q1.end());
++  p2.insert(p2.end(), r1.tokens.begin(), r1.tokens.end());
++  auto q2 = make_text(20, 220);
++  p2.insert(p2.end(), q2.begin(), q2.end());
++
++  core::SamplingParams sp2;
++  sp2.temperature = 0.0f;
++  sp2.max_tokens = 4;
++  sp2.prefix_mark = 80;
++  sp2.media_spans = {{16, 32, h1.lo, h1.hi}};
++
++  m.clear_trace();
++  eng.submit(2, p2, sp2);
++  auto r2 = col.wait(2);
++  const auto ref2 = m.reference_greedy(p2, 4);
++  bool any_virt_prefilled = false;
++  for (int32_t t : m.prefilled_tokens())
++    if (t >= kVocab) any_virt_prefilled = true;
++  expect(r2.finish == core::Finish::length && r2.tokens == ref2 && r2.cached >= 64 && !any_virt_prefilled,
++         "engine turn 2: identical image (new virtual IDs) hits cache PAST image (cached=" +
++             std::to_string(r2.cached) + ", 0 image tokens re-prefilled, exact output match)");
++
++  // Turn 3: 1-pixel modified image reusing Turn 1's EXACT virtual IDs (kVocab+0..31) -> MUST MISS before image!
++  m.bind_virtual_range(static_cast<int32_t>(kVocab + 0), 32, 102);
++  std::vector<int32_t> p3 = make_text(16, 20);
++  for (int i = 0; i < 32; ++i) p3.push_back(static_cast<int32_t>(kVocab + i));
++  p3.insert(p3.end(), q1.begin(), q1.end());
++  p3.insert(p3.end(), q2.begin(), q2.end());
++
++  core::SamplingParams sp3;
++  sp3.temperature = 0.0f;
++  sp3.max_tokens = 4;
++  sp3.media_spans = {{16, 32, h1_mod.lo, h1_mod.hi}};
++
++  m.clear_trace();
++  eng.submit(3, p3, sp3);
++  auto r3 = col.wait(3);
++  const auto ref3 = m.reference_greedy(p3, 4);
++  int virt_prefilled_3 = 0;
++  for (int32_t t : m.prefilled_tokens())
++    if (t >= kVocab) ++virt_prefilled_3;
++  expect(r3.finish == core::Finish::length && r3.tokens == ref3 && r3.cached <= 16 && virt_prefilled_3 == 32,
++         "engine turn 3: 1-px modified image (SAME virtual IDs) misses cleanly at/before image start (cached=" +
++             std::to_string(r3.cached) + ", all 32 new image tokens prefilled, exact output match)");
++
++  eng.stop();
++}
++
++void test_batch_engine_two_images_and_mid_image_clamp() {
++  ScriptedVisionModel m(/*slots=*/2, /*snap_cap=*/16, /*align=*/16, /*chunk=*/32);
++  m.bind_virtual_range(static_cast<int32_t>(kVocab + 0), 32, 301);    // Img1 (turn 1)
++  m.bind_virtual_range(static_cast<int32_t>(kVocab + 32), 32, 302);   // Img2 (turn 1)
++  m.bind_virtual_range(static_cast<int32_t>(kVocab + 200), 32, 301);  // Img1 (turn 2, same content)
++  m.bind_virtual_range(static_cast<int32_t>(kVocab + 232), 32, 303);  // Img2_mod (turn 2, modified)
++
++  const core::MediaHash128 h1{0xaaaa0001ull, 0xbbbb0001ull};
++  const core::MediaHash128 h2{0xaaaa0002ull, 0xbbbb0002ull};
++  const core::MediaHash128 h2_mod{0xaaaa0002ull, 0xbbbb0003ull};
++
++  core::BatchConfig cfg;
++  cfg.prefix_cache = true;
++  cfg.prefix_min_tokens = 16;
++  cfg.prefix_mark_min = 16;
++  cfg.prefix_live = false;
++  cfg.prefix_share = false;
++  cfg.eos_ids = {kEos};
++  core::BatchEngine eng(m, cfg);
++  Collector col;
++  eng.start(&col);
++
++  // Prompt layout:
++  // [sys:16 (0..16)] [Img1:32 (16..48)] [mid:32 (48..80)] [Img2:32 (80..112)] [tail:16 (112..128)]
++  // With chunk=32 & align=16, chunk boundaries land at 32 (MID-Img1!), 64 (in mid), 96 (MID-Img2!), 128.
++  // Also set prefix_mark = 96 (MID-Img2!) -> pc_cut MUST clamp to 80 (Img2.pos), NEVER 96!
++  std::vector<int32_t> p1 = make_text(16, 10);
++  for (int i = 0; i < 32; ++i) p1.push_back(static_cast<int32_t>(kVocab + i));
++  auto mid = make_text(32, 80);
++  p1.insert(p1.end(), mid.begin(), mid.end());
++  for (int i = 0; i < 32; ++i) p1.push_back(static_cast<int32_t>(kVocab + 32 + i));
++  auto tail = make_text(16, 200);
++  p1.insert(p1.end(), tail.begin(), tail.end());
++
++  core::SamplingParams sp1;
++  sp1.temperature = 0.0f;
++  sp1.max_tokens = 3;
++  sp1.prefix_mark = 96;  // strictly inside Img2 [80..112)!
++  sp1.media_spans = {{16, 32, h1.lo, h1.hi}, {80, 32, h2.lo, h2.hi}};
++
++  eng.submit(10, p1, sp1);
++  auto r1 = col.wait(10);
++  const auto ref1 = m.reference_greedy(p1, 3);
++  bool any_mid_image_snap = false;
++  for (int64_t pos : m.snap_positions_taken()) {
++    if (core::pos_inside_media_span(sp1.media_spans, pos)) any_mid_image_snap = true;
++  }
++  expect(r1.finish == core::Finish::length && r1.tokens == ref1 && !any_mid_image_snap,
++         "2-image + mid-image clamp: zero snapshots taken strictly inside [16..48) or [80..112)");
++
++  // Turn 2: same Img1 (new vids) + same mid + modified Img2 -> must resume at R=80 (past Img1+mid, right before Img2)!
++  std::vector<int32_t> p2 = make_text(16, 10);
++  for (int i = 0; i < 32; ++i) p2.push_back(static_cast<int32_t>(kVocab + 200 + i));
++  p2.insert(p2.end(), mid.begin(), mid.end());
++  for (int i = 0; i < 32; ++i) p2.push_back(static_cast<int32_t>(kVocab + 232 + i));
++  p2.insert(p2.end(), tail.begin(), tail.end());
++
++  core::SamplingParams sp2;
++  sp2.temperature = 0.0f;
++  sp2.max_tokens = 3;
++  sp2.media_spans = {{16, 32, h1.lo, h1.hi}, {80, 32, h2_mod.lo, h2_mod.hi}};
++
++  m.clear_trace();
++  eng.submit(11, p2, sp2);
++  auto r2 = col.wait(11);
++  const auto ref2 = m.reference_greedy(p2, 3);
++  expect(r2.finish == core::Finish::length && r2.tokens == ref2 && r2.cached == 80,
++         "2-image turn 2: resumed at exact R=80 (past Img1+mid, cleanly before modified Img2; cached=" +
++             std::to_string(r2.cached) + ")");
++
++  // Text-only regression check on same engine
++  auto tx1 = make_text(64, 50);
++  core::SamplingParams spt;
++  spt.temperature = 0.0f;
++  spt.max_tokens = 3;
++  spt.prefix_mark = 48;
++  eng.submit(12, tx1, spt);
++  auto rt1 = col.wait(12);
++  auto tx2 = tx1;
++  tx2.push_back(401);
++  tx2.push_back(402);
++  eng.submit(13, tx2, spt);
++  auto rt2 = col.wait(13);
++  expect(rt1.tokens == m.reference_greedy(tx1, 3) && rt2.tokens == m.reference_greedy(tx2, 3) && rt2.cached >= 48,
++         "text-only regression: standard prefix cache still hits (cached=" + std::to_string(rt2.cached) + ")");
++
++  eng.stop();
++}
++
++void test_kv_spill_index_and_engine_reload() {
++  const std::string dir = "/tmp/bline-imgcache-spill-" + std::to_string(static_cast<long>(::getpid()));
++  std::filesystem::create_directories(dir);
++  const std::string idx_text = dir + "/index_text.bin";
++  const std::string idx_media = dir + "/index_media.bin";
++
++  // 1. Text-only index stays ver=1 (100% backward compatible)
++  {
++    model::KvSpillIndex idx;
++    model::KvSpillIndex::Entry e;
++    e.hist = make_text(40, 10);
++    e.pos = 32;
++    e.tier = 0;
++    e.kv_key = 10;
++    e.snap_key = 11;
++    idx.add(std::move(e));
++    const auto raw = idx.serialize_index(0x1234ull);
++    uint32_t ver = 0;
++    std::memcpy(&ver, raw.data() + 4, 4);
++    expect(ver == 1u, "KvSpillIndex: text-only serializes as backward-compatible ver=1");
++    expect(idx.save_index(idx_text, 0x1234ull), "KvSpillIndex: save text-only ver=1");
++    model::KvSpillIndex reloaded;
++    expect(reloaded.load_index(idx_text, 0x1234ull) && reloaded.size() == 1,
++           "KvSpillIndex: reload text-only ver=1");
++  }
++
++  // 2. Media-bearing index serializes as ver=2, persists media_spans, and blocks hash collisions
++  {
++    const core::MediaHash128 h1{0xdeadbeef1111ull, 0xcafebabe2222ull};
++    const core::MediaHash128 h2{0xdeadbeef1111ull, 0xcafebabe2223ull};
++
++    std::vector<int32_t> hist = make_text(16, 10);
++    for (int i = 0; i < 16; ++i) hist.push_back(static_cast<int32_t>(kVocab + i));
++    auto tail = make_text(16, 90);
++    hist.insert(hist.end(), tail.begin(), tail.end());  // total 48
++
++    model::KvSpillIndex idx;
++    model::KvSpillIndex::Entry e;
++    e.hist = hist;
++    e.media_spans = {{16, 16, h1.lo, h1.hi}};
++    e.pos = 40;
++    e.tier = 0;
++    e.kv_key = 20;
++    e.snap_key = 21;
++    idx.add(std::move(e));
++
++    const auto raw = idx.serialize_index(0x5678ull);
++    uint32_t ver = 0;
++    std::memcpy(&ver, raw.data() + 4, 4);
++    expect(ver == 2u, "KvSpillIndex: media-bearing index serializes as ver=2");
++    expect(idx.save_index(idx_media, 0x5678ull), "KvSpillIndex: save media ver=2");
++
++    model::KvSpillIndex reloaded;
++    expect(reloaded.load_index(idx_media, 0x5678ull) && reloaded.size() == 1 &&
++               reloaded.get(0)->media_spans.size() == 1 && reloaded.get(0)->media_spans[0].hash_lo == h1.lo,
++           "KvSpillIndex: reload media ver=2 preserves media_spans");
++
++    // Prompt with identical image (different virtual IDs) -> HIT!
++    std::vector<int32_t> q_same = make_text(16, 10);
++    for (int i = 0; i < 16; ++i) q_same.push_back(static_cast<int32_t>(kVocab + 300 + i));
++    q_same.insert(q_same.end(), tail.begin(), tail.end());
++    q_same.push_back(250);
++    const std::vector<core::MediaSpan> sp_same = {{16, 16, h1.lo, h1.hi}};
++    expect(reloaded.match(q_same, 0, 16, kVocab, sp_same) == 0,
++           "KvSpillIndex: reloaded ver=2 matches identical image with different virtual IDs");
++
++    // Prompt with 1-px modified image (SAME virtual IDs as spilled record!) -> MISS!
++    std::vector<int32_t> q_diff = hist;
++    q_diff.push_back(250);
++    const std::vector<core::MediaSpan> sp_diff = {{16, 16, h2.lo, h2.hi}};
++    expect(reloaded.match(q_diff, 0, 16, kVocab, sp_diff) == -1,
++           "KvSpillIndex: reloaded ver=2 rejects modified image even with identical virtual IDs");
++
++    // holds() dedup: identical image with different virtual IDs recognized as already on disk; modified image is not!
++    expect(reloaded.holds(q_same, 40, sp_same, kVocab),
++           "KvSpillIndex::holds: detects duplicate image sequence despite new virtual IDs");
++    expect(!reloaded.holds(q_diff, 40, sp_diff, kVocab),
++           "KvSpillIndex::holds: distinguishes modified image despite identical virtual IDs");
++  }
++
++  // 3. Full BatchEngine Tier-2 eviction & reload over an image-bearing prefix (1 slot -> eviction triggers spill!)
++  {
++    const std::string spill_dir = dir + "/tier2";
++    std::filesystem::create_directories(spill_dir);
++    ScriptedVisionModel m(/*slots=*/1, /*snap_cap=*/4, /*align=*/16, /*chunk=*/256, /*enable_spill=*/true);
++    m.bind_virtual_range(static_cast<int32_t>(kVocab + 0), 32, 701);    // Turn 1 ImgA
++    m.bind_virtual_range(static_cast<int32_t>(kVocab + 100), 32, 701);  // Turn 3 ImgA (new virtual IDs!)
++    const core::MediaHash128 hA{0x77770001ull, 0x88880001ull};
++
++    core::BatchConfig cfg;
++    cfg.prefix_cache = true;
++    cfg.prefix_min_tokens = 16;
++    cfg.prefix_mark_min = 16;
++    cfg.prefix_live = false;
++    cfg.kv_spill_dir = spill_dir;
++    cfg.kv_spill_min_tokens = 16;
++    cfg.eos_ids = {kEos};
++    core::BatchEngine eng(m, cfg);
++    Collector col;
++    eng.start(&col);
++
++    // Req 1: [sys:16] [ImgA:32] [tail:32] -> parked on slot 0 with snapshot at 64
++    std::vector<int32_t> p1 = make_text(16, 15);
++    for (int i = 0; i < 32; ++i) p1.push_back(static_cast<int32_t>(kVocab + i));
++    auto t1 = make_text(32, 110);
++    p1.insert(p1.end(), t1.begin(), t1.end());
++    core::SamplingParams sp1;
++    sp1.temperature = 0.0f;
++    sp1.max_tokens = 3;
++    sp1.prefix_mark = 64;
++    sp1.media_spans = {{16, 32, hA.lo, hA.hi}};
++    eng.submit(100, p1, sp1);
++    auto r1 = col.wait(100);
++    expect(r1.finish == core::Finish::length, "tier2 engine req 1 finished");
++
++    // Req 2: completely unrelated text prompt -> evicts slot 0 to Tier-2 spill!
++    auto other = make_text(64, 300);
++    core::SamplingParams sp2;
++    sp2.temperature = 0.0f;
++    sp2.max_tokens = 2;
++    eng.submit(101, other, sp2);
++    auto r2 = col.wait(101);
++    expect(r2.finish == core::Finish::length && m.disk_saves() >= 1,
++           "tier2 engine req 2 evicted image session to Tier-2 (saves=" + std::to_string(m.disk_saves()) + ")");
++
++    // Req 3: follow-up turn with SAME ImgA (different virtual IDs kVocab+100..131) -> reloads from Tier-2 past ImgA!
++    std::vector<int32_t> p3 = make_text(16, 15);
++    for (int i = 0; i < 32; ++i) p3.push_back(static_cast<int32_t>(kVocab + 100 + i));
++    p3.insert(p3.end(), t1.begin(), t1.end());
++    p3.push_back(420);
++    core::SamplingParams sp3;
++    sp3.temperature = 0.0f;
++    sp3.max_tokens = 3;
++    sp3.media_spans = {{16, 32, hA.lo, hA.hi}};
++    eng.submit(102, p3, sp3);
++    auto r3 = col.wait(102);
++    const auto ref3 = m.reference_greedy(p3, 3);
++    expect(r3.finish == core::Finish::length && r3.tokens == ref3 && r3.cached >= 64 && m.disk_reloads() >= 1,
++           "tier2 engine req 3 reloaded spilled image session past ImgA (cached=" + std::to_string(r3.cached) +
++               ", reloads=" + std::to_string(m.disk_reloads()) + ", exact output match)");
++
++    eng.stop();
++  }
++
++  std::error_code ec;
++  std::filesystem::remove_all(dir, ec);
++}
++
++void test_media_emb_lru_cache() {
++  struct DummyEmb {
++    std::vector<uint16_t> data;
++  };
++  core::MediaEmbLruCache<DummyEmb> cache(/*max_bytes=*/2048);
++
++  const core::MediaHash128 k1{1, 10}, k2{2, 20}, k3{3, 30};
++  expect(cache.get(k1) == nullptr && cache.misses() == 1, "emb cache: initial miss");
++
++  auto e1 = std::make_shared<DummyEmb>(DummyEmb{{1, 2, 3}});
++  auto e2 = std::make_shared<DummyEmb>(DummyEmb{{4, 5, 6}});
++  auto e3 = std::make_shared<DummyEmb>(DummyEmb{{7, 8, 9}});
++  cache.put(k1, e1, 1024);
++  cache.put(k2, e2, 1024);
++  expect(cache.size() == 2 && cache.bytes() == 2048, "emb cache: holds 2 entries at cap");
++
++  // Touch k1 so k2 becomes LRU, then insert k3 -> k2 evicted, k1 & k3 kept!
++  auto got1 = cache.get(k1);
++  expect(got1 != nullptr && got1->data == e1->data && cache.hits() == 1,
++         "emb cache: hit returns exact cached embeddings (ViT skipped)");
++  cache.put(k3, e3, 1024);
++  expect(cache.size() == 2 && cache.bytes() == 2048 && cache.get(k2) == nullptr && cache.get(k1) != nullptr &&
++             cache.get(k3) != nullptr,
++         "emb cache: LRU evicts k2 while keeping hot k1 and new k3");
++
++  // Cap 0 disables caching completely
++  core::MediaEmbLruCache<DummyEmb> off(/*max_bytes=*/0);
++  off.put(k1, e1, 64);
++  expect(off.size() == 0 && off.get(k1) == nullptr, "emb cache: max_bytes=0 disables cache cleanly");
++}
++
++}  // namespace
++
++int main() {
++  try {
++    test_sha256_and_media_hashes();
++    test_media_lcp2_and_clamps();
++    test_batch_engine_post_image_cache();
++    test_batch_engine_two_images_and_mid_image_clamp();
++    test_kv_spill_index_and_engine_reload();
++    test_media_emb_lru_cache();
++  } catch (const std::exception &ex) {
++    std::printf("[FAIL] uncaught exception: %s\n", ex.what());
++    ++g_failures;
++  }
++  std::printf("%s: %d failure(s)\n", g_failures ? "FAILED" : "OK", g_failures);
++  return g_failures ? 1 : 0;
++}
+diff --git a/tests/test_server.cpp b/tests/test_server.cpp
+index c913635..6083e6c 100644
+--- a/tests/test_server.cpp
++++ b/tests/test_server.cpp
+@@ -3974,6 +3974,7 @@ struct RecEngine final : core::Engine {
+   std::mutex mu;
+   std::vector<std::pair<std::vector<int32_t>, int32_t>> got;  // (prompt, prefix_mark)
+   std::vector<bool> reasoning;  // the SamplingParams::reasoning_open of each submit (the thinking budget arms on it)
++  std::vector<std::vector<core::MediaSpan>> spans;  // SamplingParams::media_spans of each submit
+   void start(core::EventSink *sink) override { stub.start(sink); }
+   void stop() override { stub.stop(); }
+   void submit(uint64_t id, std::vector<int32_t> prompt, const core::SamplingParams &p) override {
+@@ -3981,6 +3982,7 @@ struct RecEngine final : core::Engine {
+       std::lock_guard<std::mutex> lk(mu);
+       got.push_back({prompt, p.prefix_mark});
+       reasoning.push_back(p.reasoning_open);
++      spans.push_back(p.media_spans);
+     }
+     stub.submit(id, std::move(prompt), p);
+   }
+@@ -4212,9 +4214,11 @@ void test_images(const std::string &tokdir) {
+   const auto v2 = post(r.base + "/v1/chat/completions", body("{\"type\":\"text\",\"text\":\"Compare\"}," + img_obj + "," + img_in), &st);
+   if (st != 200) std::printf("  two images: %s\n", json::dump(v2).c_str());
+   std::vector<int32_t> got;
++  std::vector<core::MediaSpan> got_spans;
+   {
+     std::lock_guard<std::mutex> lk(rec.mu);
+     if (!rec.got.empty()) got = rec.got.back().first;
++    if (!rec.spans.empty()) got_spans = rec.spans.back();
+   }
+   // expect <|vision_start|> 300000..300005 <|vision_end|> <|vision_start|> 301000..301006 <|vision_end|>, no pad left
+   bool ok = st == 200 && media.pad >= 0 && media.sizes.size() == 2 && media.sizes[0].first > 0 && std::count(got.begin(), got.end(), media.pad) == 0;
+@@ -4229,6 +4233,12 @@ void test_images(const std::string &tokdir) {
+   }
+   expect(ok && found == 2, "server: two image parts (image_url object, input_image string) -> each image's ids between its vision markers, in order (" +
+                                std::to_string(st) + ", " + std::to_string(found) + " found, " + std::to_string(media.sizes.size()) + " decoded)");
++  const bool spans_ok = got_spans.size() == 2 && got_spans[0].count == 6 && got_spans[1].count == 7 &&
++                        got[static_cast<size_t>(got_spans[0].pos)] == 300000 &&
++                        got[static_cast<size_t>(got_spans[1].pos)] == 301000 &&
++                        (got_spans[0].hash_lo != 0 || got_spans[0].hash_hi != 0) &&
++                        got_spans[0].hash_lo == got_spans[1].hash_lo && got_spans[0].hash_hi == got_spans[1].hash_hi;
++  expect(spans_ok, "server: image parts populate identical 128-bit SHA-256 MediaSpans at exact expanded offsets");
+   int s1 = 0, s2 = 0, s3 = 0, s4 = 0;
+   post(r.base + "/v1/chat/completions", body("{\"type\":\"image_url\",\"image_url\":{\"url\":\"file:///tmp/a.png\"}}"), &s1);
+   post(r.base + "/v1/chat/completions", body("{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AAAA\"}}"), &s2);
