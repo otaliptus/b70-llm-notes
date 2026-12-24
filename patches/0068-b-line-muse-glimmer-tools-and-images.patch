@@ -1,0 +1,98 @@
+diff --git a/src/arch/common/draft_tree.cpp b/src/arch/common/draft_tree.cpp
+index f93321d..1d17502 100644
+--- a/src/arch/common/draft_tree.cpp
++++ b/src/arch/common/draft_tree.cpp
+@@ -165,6 +165,7 @@ float HostDraftTree::copy_next(const int32_t *path, int d, int32_t *next) const
+   int best = 0;
+   bool tie = false;
+   for (int e = head_[kMin - 2][hash_of(s, kMin)], hops = 0; e >= 0 && hops < 64; e = prev_[kMin - 2][static_cast<size_t>(e)], ++hops) {
++    if (const int32_t t = h_[static_cast<size_t>(e)]; t < 0 || static_cast<size_t>(t) * static_cast<size_t>(rank_) >= succ_.size()) continue;  // an image row's id: not a word
+     int len = 0;
+     while (len < kMax && e - 1 - len >= kPad && h_[static_cast<size_t>(e - 1 - len)] == at(len)) ++len;
+     if (len < kMin) continue;
+diff --git a/src/core/batch_engine.cpp b/src/core/batch_engine.cpp
+index 3de6da8..6d2ce99 100644
+--- a/src/core/batch_engine.cpp
++++ b/src/core/batch_engine.cpp
+@@ -2099,14 +2099,21 @@ void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, boo
+   if (!spill_on_ || hist.empty()) return;
+   SlotCache &c = pc_[static_cast<size_t>(slot)];
+   if (c.snaps.empty()) return;  // the newest snapshot is the resume point; without one there is nothing to write
+-  const int64_t pos = c.snaps.back().pos;
++  // An image's ids name rows of the vision store, not its content, and start again at the next request (and server): a state behind
++  // an image would be taken for any other image of that size. So the newest state in front of the first image goes out.
++  const int64_t V = m_.vocab(), img = std::find_if(hist.begin(), hist.end(), [V](int32_t t) { return t >= V; }) - hist.begin();
++  size_t k = c.snaps.size();
++  while (k > 0 && img < static_cast<int64_t>(hist.size()) && c.snaps[k - 1].pos > img) --k;
++  if (k == 0) return;
++  const auto &snap = c.snaps[k - 1];
++  const int64_t pos = snap.pos;
+   if (pos < std::max<int64_t>(cfg_.kv_spill_min_tokens, cfg_.prefix_min_tokens)) return;
+   if (pos >= static_cast<int64_t>(hist.size())) return;  // the tokens behind it are not the whole state's history
+   if (spill_idx_.holds(hist, pos)) return;  // the same state is already on disk
+   // what this costs the scheduler (every running request waits for it: a soak test's 30-35 s pauses were
+   // three of these, 258K tokens each). One stderr line when it held the loop over 1 s, every save with XEN_SPILL_LOG.
+   const auto t_spill = clock::now();
+-  const uint64_t snap_key = m_.snap_spill(slot, c.snaps.back().id);
++  const uint64_t snap_key = m_.snap_spill(slot, snap.id);
+   if (snap_key == 0) return;  // nothing written (the store is closed): the cold path, as without the tier
+   const uint64_t kv_key = kv_shared_ ? m_.kv_spill_for(slot, pos, snap_key) : 0;  // paired with its snapshot record
+   if (kv_shared_ && kv_key == 0) {  // the page image did not commit: the pages are about to be released, so an entry would resume nothing
+diff --git a/src/text/chat/parser_muse.cpp b/src/text/chat/parser_muse.cpp
+index b12616e..a8f48ec 100644
+--- a/src/text/chat/parser_muse.cpp
++++ b/src/text/chat/parser_muse.cpp
+@@ -142,6 +142,7 @@ class MuseParser final : public OutputParser {
+       if (v1 == string_view::npos) break;
+       pos = v1 + pend.size();
+     }
++    if (tools_ && !known(name)) name = declared_name(name);
+     if (!tools_ || !known(name)) {  // not a call this request can make: the reader sees what was written
+       first_ = true;
+       emit(Delta::content, raw, out);
+@@ -163,6 +164,19 @@ class MuseParser final : public OutputParser {
+     return false;
+   }
+ 
++  // Muse occasionally qualifies an un-namespaced declared tool as "Read.Read", "functions.Read",
++  // "tools.Read", or "default.Read". Resolve only when the written name is undeclared, contains
++  // a single dot, the prefix is redundant, and the leaf matches a declared tool.
++  std::string declared_name(const std::string &name) const {
++    const size_t dot = name.find('.');
++    if (dot == std::string::npos || name.find('.', dot + 1) != std::string::npos || !schemas_ || !schemas_->is_array())
++      return name;
++    const std::string ns = name.substr(0, dot), leaf = name.substr(dot + 1);
++    if (leaf.empty()) return name;
++    const bool redundant = ns == leaf || ns == "functions" || ns == "tools" || ns == "default";
++    return redundant && known(leaf) ? leaf : name;
++  }
++
+   const bool tools_, no_calls_;
+   const Value *schemas_;
+   bool header_ = true, between_ = false, first_ = true, any_reasoning_ = false, any_content_ = false, markup_ = false;
+diff --git a/tests/test_chat_muse.cpp b/tests/test_chat_muse.cpp
+index 6fb676c..22b6b10 100644
+--- a/tests/test_chat_muse.cpp
++++ b/tests/test_chat_muse.cpp
+@@ -98,6 +98,21 @@ int main() {
+   expect(*f, tools, with_tools, "a call cut off by the token limit keeps what closed",
+          " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n<atem:par",
+          {"", "", R"(get_weather({"city": "Paris"}))"});
++  // Issue #109: redundant namespaces (X.X, functions.X, tools.X, default.X) resolve to declared bare tools;
++  // exact declared dotted tools (fs.read) stay intact; unknown prefixes / undeclared leaves stay content.
++  const auto named = [](const std::string &n) {
++    return " to=" + n + "<|message|><atem:function_calls>\n<atem:invoke name=\"" + n + "\">\n</atem:invoke>\n</atem:function_calls><|eot|>";
++  };
++  for (const char *q : {"get_weather.get_weather", "functions.get_weather", "tools.get_weather", "default.get_weather"})
++    expect(*f, tools, with_tools, std::string("a needless namespace is dropped: ") + q, named(q), {"", "", "get_weather({})"});
++  expect(*f, tools, with_tools, "resolved tool still applies schema arg typing",
++         " to=get_weather.get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather.get_weather\">\n"
++         "<atem:parameter name=\"metric\">true</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>",
++         {"", "", R"(get_weather({"metric": true}))"});
++  expect(*f, tools, with_tools, "declared dotted tool name stays intact", named("fs.read"), {"", "", "fs.read({})"});
++  for (const char *q : {"other.get_weather", "functions.rm_rf", "functions.fs.read", "get_weather.rm_rf", "functions."})
++    expect(*f, tools, with_tools, std::string("an undeclared name stays content: ") + q, named(q),
++           {"", std::string("<atem:function_calls>\n<atem:invoke name=\"") + q + "\">\n</atem:invoke>\n</atem:function_calls>", ""});
+   std::printf("chat-muse: %d passed, %d failed\n", g_pass, g_fail);
+   return g_fail ? 1 : 0;
+ }

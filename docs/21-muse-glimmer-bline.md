@@ -1,9 +1,14 @@
-# Muse Glimmer 1.5 30B at 100K context on one Arc Pro B70 (B-Line + patches 0065-0067)
+# Muse Glimmer 1.5 30B at 100K context on one Arc Pro B70 (B-Line + patches 0065-0068)
 
 Goal: 150 tok/s decode at ~100K tokens of context without losing accuracy. **Result: 144.6 tok/s pooled. The goal was not met.**
 llama.cpp on the same tasks makes 58.2. Patches 0066 and 0067 (same day) are about prefill: a cold 100K prompt in 34.5-36 s instead
 of 60-64, see [Prefill](#prefill-patch-0066) and [Prefill, second round](#prefill-second-round-patch-0067). The decode numbers below were
-measured with 0065 alone; the later patches do not change decode speed.
+measured with 0065 alone; the later patches do not change decode speed. Patch 0068 fixes a tool-call problem and makes image input safe to
+use, see [Tool calls and images](#tool-calls-and-images-patch-0068). **Do not turn on `--vision` with 0065-0067 alone: the server can stop.**
+
+![Decode and prefill speed against context, one Arc Pro B70](img/glimmer-speed-vs-context.png)
+
+*Speed: 10 graded tasks per point, pooled (all tokens / all decode seconds), one run each. Prefill: single cold reads. Two different scales.*
 
 - Model: Meta's official INT4 QAT release (4-bit codes, group 256, fractional offsets), 29.6B dense, 52 layers.
 - Engine: [B-Line](https://github.com/nxtlvlyt/b-line) `013c4c7` (Apache-2.0) with
@@ -130,12 +135,16 @@ documents always come in the same order and the question last, so the core tasks
 | prompt tokens | same 10 core tasks correct | all tasks correct | reading the prompt from nothing | decode, 10 core tasks, pooled |
 |---:|---:|---:|---:|---:|
 | 36-67K (only the task's own documents) | 9/10 | 9/10 | 11-22 s | 177 tok/s |
+| 103-126K | 8/10 | 8/10 | 36-47 s (2,880-2,700 tok/s) | 162 tok/s |
 | 228K | 8/10 | 8/10 | 101 s (2,270 tok/s) | 144 tok/s |
 | 505K | 9/10 | 13/14 | 323 s (1,560 tok/s) | 114 tok/s |
 | 938K | 9/10 | 15/17 | 885 s (1,060 tok/s) | 87 tok/s |
 
 - No sign that length hurts correctness, but with 10 tasks and one run each a difference of one or two tasks means nothing. One code task
-  failed at every size, including the short one; the other two misses came at one size only.
+  (`h10`) failed at every size except 103-126K, each time on a compile error. The other four
+  misses (three compile errors, one wrong amount) came at one size each.
+- The 103-126K row was added on 2026-12-24 (`CTX=524288`). Its speed is not comparable with the 144.6 tok/s above: that benchmark has other
+  tasks, among them open prose, which is the slowest kind of text here.
 - The 505K time is the sum of two stages (101 + 222 s). The 938K time was measured in one go.
 - Another question about the same documents usually starts after 0.3-4 s. Once, in 16 follow-ups at 938K, the cached prompt had been lost and
   was read again (885 s). The cause is not known.
@@ -143,6 +152,33 @@ documents always come in the same order and the question last, so the core tasks
   correct). Rerun with all remaining context allowed, it was correct at every size, with 14,000-27,000 tokens. The table has the rerun. Without
   `max_tokens` the server uses all the context that is left.
 - Accuracy against a reference (NLL) was only checked up to ~100K.
+
+## Tool calls and images (patch 0068)
+
+Measured on 2026-12-24 with 0065-0068.
+
+**Tool calls.** The model sometimes writes `Read.Read` for a tool declared as `Read`. The engine then returned the call as text and an agent
+stopped. The fix is B-Line's own (`9dc436d`, issue #109), taken over for this base version.
+
+**Images.** B-Line has the vision code; it needs the `Vision-Q8` pack (folder of `nxtlvltech/Muse-Glimmer-1.5-30B-B-Line`, 1.9 GiB of video
+memory). Set `VISION_DIR` in the serve script. Two bugs came up and are fixed:
+
+1. **The server stopped with `verify: token id out of range`.** Caused by 0065: the draft tree copies what followed the same words earlier in the
+   prompt, and could copy an image position as if it were a word. Text-only use was never affected.
+2. **A new image could be answered from an older one, without an error.** Not caused by these patches. With `--kv-spill-dir`, saved contexts name an image by
+   its row number, not by its content, so after a restart another image of the same size matched. Now only the part in front of the first
+   image is saved.
+
+| Check, one run each | Result |
+|---|---|
+| six images with random content (shapes, 64 px and 17 px codes, table, bar chart, counting) | 6/6, also at `CTX=1048576` |
+| 330 image requests on one server | none failed, 11 of 11 graded answers right |
+| tool calls, live | 12/12, and an image returned by a tool is read |
+| ten graded text tasks at 103-126K, images on / off | 8/10 and 163.4 tok/s / 8/10 and 161.6 tok/s |
+| cold read of 103K tokens, images on / off | 36.1-36.2 s / 35.6-35.9 s |
+
+Limits: everything behind the first image is read again on every turn (32K tokens behind it: 9.9 s per turn), so put long documents in front of the
+image. Very small text can be misread: behind 9.5K tokens of documents, two letters of one 17 px code came back swapped, in both tries.
 
 ## What made decode faster
 
@@ -181,6 +217,7 @@ git clone https://github.com/nxtlvlyt/b-line && cd b-line && git checkout 013c4c
 git apply ../b70-llm-notes/patches/0065-b-line-muse-glimmer-100k-decode.patch
 git apply ../b70-llm-notes/patches/0066-b-line-muse-glimmer-prefill.patch
 git apply ../b70-llm-notes/patches/0067-b-line-muse-glimmer-prefill-2.patch
+git apply ../b70-llm-notes/patches/0068-b-line-muse-glimmer-tools-and-images.patch
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=icpx && cmake --build build --target bline-server
 # weights: codes from the official Q4_K GGUF, scales / offsets / norms from meta-models/Muse-Glimmer-1.5-30B-INT4, checked against it
 PYTHONPATH=llama.cpp/gguf-py python3 scripts/make-glimmer-pack.py $MODELS_DIR/qat-pack Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
@@ -191,4 +228,4 @@ BLINE_DIR=/path/to/b-line MODELS_DIR=/path/to/models API_KEY_FILE=~/inference.ke
 The measured setup also sets `DRAFT_VOCAB`: an int32 file with all 202,048 token ids, most frequent first, counted on source code,
 documentation and the model's own output. Without it the full draft head is used (about 1 ms more per step).
 
-Limits: text only, one request at a time. The script starts with 128K of context; `CTX` goes up to 1,048,576 (see [Long context](#long-context-256k-512k-1m)).
+Limits: one request at a time. Images are off unless `VISION_DIR` is set. The script starts with 128K of context; `CTX` goes up to 1,048,576 (see [Long context](#long-context-256k-512k-1m)).
