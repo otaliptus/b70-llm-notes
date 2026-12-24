@@ -165,9 +165,12 @@ memory). Set `VISION_DIR` in the serve script. Two bugs came up and are fixed:
 
 1. **The server stopped with `verify: token id out of range`.** Caused by 0065: the draft tree copies what followed the same words earlier in the
    prompt, and could copy an image position as if it were a word. Text-only use was never affected.
-2. **A new image could be answered from an older one, without an error.** Not caused by these patches. With `--kv-spill-dir`, saved contexts name an image by
-   its row number, not by its content, so after a restart another image of the same size matched. Now only the part in front of the first
-   image is saved.
+2. **A new image could be answered from an older one, without an error.** This was in B-Line itself. With `--kv-spill-dir`, saved contexts
+   named an image by its row number, not by its content, so another image of the same size behind the same text matched. It happened after a
+   restart, and without one as soon as the older chat had moved to disk. On unmodified v1.5.3, four flat-colour images in a row were answered
+   red, blue, red, blue (sent: red, blue, yellow, green). 0068 saves only the part in front of the first image; with that change alone on
+   v1.5.3 all four were right. **B-Line v1.5.4 (`01ec886`) fixes
+   it properly:** it names images by content, so it was right in the same test and also reuses the text behind an image it has seen.
 
 | Check, one run each | Result |
 |---|---|
