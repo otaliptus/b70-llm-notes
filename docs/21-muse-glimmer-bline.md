@@ -188,7 +188,7 @@ workaround of 0068 for the second bug; the fix for the first one stays.
 |---|---:|---:|
 | turn 2, one image and then 32K tokens of text, time to first token | 9.9 s | **0.18 s** |
 | same question again, one image and then 7K tokens, time to first token | 2.5 s | **0.31 s** |
-| cold read / decode, 103K tokens of text | 36.2 s / 144.9 tok/s | 36.2 s / 144.9 tok/s |
+| cold read / decode, 103K tokens of text | 35.9 s / 145.2 tok/s | 36.2 s / 144.9 tok/s |
 
 It never answered from a wrong image: same-size images in a row, two images in one prompt, swapped order, a new image in turn 2, and all of
 the restart tests. At temperature 0, the answer behind a cached image was identical to the uncached one (2 of 2). 330 image requests: none
